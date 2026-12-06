@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/controlRoot"
+    android:layout_width="wrap_content"
+    android:layout_height="56dp"
+    android:background="@drawable/bg_floating_control"
+    android:contentDescription="@string/floating_control_description"
+    android:elevation="10dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="4dp"
+    android:paddingTop="4dp"
+    android:paddingEnd="2dp"
+    android:paddingBottom="4dp">
+
+    <!-- 탭: 지금 화면을 제자리 번역 / 끌기: 위치 이동 -->
+    <FrameLayout
+        android:id="@+id/btnTranslate"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:background="@drawable/bg_floating_button"
+        android:contentDescription="@string/floating_translate_description">
+
+        <ImageView
+            android:id="@+id/ivFloatingIcon"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_gravity="center"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_translate"
+            app:tint="@color/white" />
+
+        <ProgressBar
+            android:id="@+id/progressFloating"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_gravity="center"
+            android:indeterminate="true"
+            android:indeterminateTint="@color/white"
+            android:visibility="gone" />
+    </FrameLayout>
+
+    <!-- 실시간 자동 번역 ON/OFF -->
+    <TextView
+        android:id="@+id/btnRealtime"
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:layout_marginStart="6dp"
+        android:background="@drawable/bg_chip_on"
+        android:gravity="center"
+        android:includeFontPadding="false"
+        android:minWidth="66dp"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
+        android:text="@string/realtime_on"
+        android:textColor="@color/white"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <!-- 번역문만 지우기(플로팅 컨트롤은 유지) -->
+    <ImageButton
+        android:id="@+id/btnClearTranslations"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_marginStart="2dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/clear_translations_button"
+        android:padding="8dp"
+        android:src="@drawable/ic_hide_translation"
+        app:tint="#E6FFFFFF" />
+
+    <!-- 플로팅 끄기 -->
+    <ImageButton
+        android:id="@+id/btnCloseControl"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/floating_off_button"
+        android:padding="9dp"
+        android:src="@drawable/ic_close"
+        app:tint="#FFD9D9" />
+</LinearLayout>

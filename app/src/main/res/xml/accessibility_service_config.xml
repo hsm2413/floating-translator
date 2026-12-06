@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  화면 읽기 설정.
+  - canRetrieveWindowContent: 현재 화면의 텍스트 노드를 읽습니다.
+  - canTakeScreenshot: API 30+에서 화면 공유 팝업 없이 스크린샷을 얻어 이미지 속 글자를 OCR 합니다.
+  - 이벤트: 화면 전환 / 내용 변경 / 스크롤이 멈추면 실시간 번역을 다시 읽습니다.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="400"
+    android:summary="@string/accessibility_service_summary" />

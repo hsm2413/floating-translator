@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#A9A8FF</color>
+    <color name="brand_primary_container">#2C2C55</color>
+    <color name="brand_on_primary_container">#E4E4FF</color>
+    <color name="brand_secondary">#5FD8C8</color>
+    <color name="brand_secondary_container">#123B37</color>
+
+    <color name="surface">#121218</color>
+    <color name="card_bg">#1D1D26</color>
+    <color name="card_stroke">#2E2E3B</color>
+
+    <color name="text_primary">#F2F1F8</color>
+    <color name="text_secondary">#B9B8C8</color>
+    <color name="text_tertiary">#8B8A9C</color>
+
+    <color name="success">#6EDD9A</color>
+    <color name="warning">#F3C173</color>
+    <color name="danger">#FFB4AB</color>
+
+    <color name="pill_ok_bg">#1C452C</color>
+    <color name="pill_ok_text">#9BEBB4</color>
+    <color name="pill_need_bg">#43301A</color>
+    <color name="pill_need_text">#F5CC8C</color>
+
+    <color name="white">#FFFFFF</color>
+    <color name="on_primary">#16163A</color>
+</resources>
