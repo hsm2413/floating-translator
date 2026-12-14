@@ -215,7 +215,7 @@ floating-translator/
 │     │  ├─ ocr/TextRecognizerFactory.kt
 │     │  ├─ overlay/TranslationOverlayView.kt
 │     │  ├─ translation/TranslationEngine.kt, HybridTranslationEngine.kt, MlKitTranslationEngine.kt, TranslationEngines.kt
-│     │  ├─ translation/online/GoogleTranslateProtocol.kt, GoogleTranslateResponse.kt, OnlineTranslationEngine.kt
+│     │  ├─ translation/online/GoogleTranslateProtocol.kt, GoogleTranslateResponse.kt, OnlineTranslationEngine.kt, OnlineRequestGuard.kt
 │     │  └─ util/AppPrefs.kt, TranslatorStatus.kt, ReadPacer.kt, ScreenshotBudget.kt, BitmapMemory.kt, FloatingControlPosition.kt, DragTracker.kt
 │     └─ res/
 │        ├─ xml/accessibility_service_config.xml
@@ -256,8 +256,9 @@ floating-translator/
 - **온라인 번역 엔진** (`translation/online/`): `HttpURLConnection` + `org.json` 만 사용(추가 라이브러리 없음). `connectTimeout 5초` · `readTimeout 8초`, `Dispatchers.IO`.
 - **배치 번역**: 화면 하나(최대 90블록)를 90번 요청하지 않습니다. 블록 최대 **18개 · 600자**씩 `[[PKT1]]` 구분자로 묶어 한 요청에 보내고(90블록 → 5요청), 응답을 구분자로 되돌립니다. 구분자가 사라진 묶음만 그 묶음 블록을 개별 번역으로 폴백합니다. 묶음이 끝날 때마다 그 블록부터 화면에 그립니다.
 - **설정 화면**: 모델 줄이 “인터넷 연결로 바로 번역돼요 · 모델 없이 사용 가능” / “기기 안 모델 준비됨 · 인터넷 없이도 번역” 으로 바뀌고, 다운로드 버튼은 **선택 사항**(“오프라인 모델 미리 받기”)으로 남습니다. 모델이 없어도 경고가 아니라 안내로 표시합니다.
+- **서버 거부 시 물러서기** (`OnlineRequestGuard`): HTTP 429·403 이나 “Sorry…/automated queries/캡차” 페이지를 받으면 60초 동안 요청을 보내지 않고 바로 실패로 돌려줍니다(계속 두드려 더 오래 막히는 것을 막음). 쉰 뒤 성공하면 곧바로 해제됩니다.
 - **안내 문구**: 인터넷도 안 되고 기기 안 모델도 없어 번역을 하나도 못 그리면 “인터넷 연결을 확인해 주세요…” 토스트를 띄우고(20초에 한 번), 어떤 경우에도 `finally` 에서 로딩 스피너를 내립니다.
-- **검증**: 단위 테스트 **130개** 통과(신규 51개: 프로토콜·응답 파서·온라인 엔진 폴백·하이브리드 선택), `lintDebug` 0 errors / 14 warnings(직전과 동일), `assembleDebug -Parm64Only=true` 성공, 16KB `zipalign` 통과, 서명 인증서 SHA-256 `1e1213a2…fad1fe`(v3.0.0~v3.0.3과 동일 → 덮어 설치 가능).
+- **검증**: 단위 테스트 **140개** 통과(신규 61개: 프로토콜 22 · 응답 파서 10 · 온라인 엔진 13 · 거부 가드 7 · 하이브리드 8 · 예산 1), `lintDebug` 0 errors / 14 warnings(직전과 동일), `assembleDebug -Parm64Only=true` 성공(38,722,376 bytes), 16KB `zipalign` 통과, 서명 인증서 SHA-256 `1e1213a2…fad1fe`(v3.0.0~v3.0.3과 동일 → 덮어 설치 가능).
 
 ### v3.0.3 (versionCode 7) — 번역 무한 로딩 · 모델 다운로드 원인 표시 · 언어 목록
 - **무한 로딩 수정(확정)**: `MlKitTranslationEngine.translate()` 가 **블록마다** `downloadModelIfNeeded(...).await()` 를 상한 없이 기다렸고, `translate()`·`recognizeBlocks()`·`readAndTranslate()` 전체에도 타임아웃이 없었습니다. 모델이 없거나 다운로드가 멈추면 첫 블록에서 영원히 멈춰 로딩 스피너가 계속 돌고 `workMutex` 가 잠긴 채로 남아 다시 눌러도 같은 자리에서 기다렸습니다. 이제 **모델 준비는 한 번**만 하고(블록 번역에서는 모델 IPC 없음), 모든 ML Kit 호출이 시간 예산을 거칩니다.

@@ -10,8 +10,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /** 온라인 번역이 실패한 이유(사용자 화면에는 한 줄로 요약해 보여 줍니다). */
-class OnlineTranslationException(message: String, cause: Throwable? = null) :
-    Exception(message, cause)
+class OnlineTranslationException(
+    message: String,
+    cause: Throwable? = null,
+    /** HTTP 상태 코드(응답을 받지 못했으면 null). */
+    val statusCode: Int? = null
+) : Exception(message, cause)
 
 /** 번역 요청을 실제로 보내는 쪽. 테스트에서 가짜 구현으로 바꿔 끼웁니다. */
 interface OnlineTranslateFetcher {
@@ -44,7 +48,8 @@ class HttpTranslateFetcher(
                     connection.errorStream?.bufferedReader()?.use { it.readText().take(200) }
                 }.getOrNull()
                 throw OnlineTranslationException(
-                    "온라인 번역 응답 오류(HTTP $code)" + if (detail.isNullOrBlank()) "" else ": $detail"
+                    "온라인 번역 응답 오류(HTTP $code)" + if (detail.isNullOrBlank()) "" else ": $detail",
+                    statusCode = code
                 )
             }
             connection.inputStream.bufferedReader().use { it.readText() }
@@ -80,7 +85,8 @@ class HttpTranslateFetcher(
 class OnlineTranslationEngine(
     private val fetcher: OnlineTranslateFetcher = HttpTranslateFetcher(),
     private val maxBlocksPerRequest: Int = GoogleTranslateProtocol.DEFAULT_MAX_BLOCKS,
-    private val maxCharsPerRequest: Int = GoogleTranslateProtocol.DEFAULT_MAX_CHARS
+    private val maxCharsPerRequest: Int = GoogleTranslateProtocol.DEFAULT_MAX_CHARS,
+    private val guard: OnlineRequestGuard = OnlineRequestGuard()
 ) : TranslationEngine {
 
     /** 온라인 번역은 내려받을 모델이 없습니다. */
@@ -120,6 +126,11 @@ class OnlineTranslationEngine(
             maxBlocks = maxBlocksPerRequest,
             maxChars = maxCharsPerRequest
         )) {
+            // 서버가 자동 요청으로 거부한 직후에는 더 두드리지 않고 바로 실패로 돌려줍니다.
+            if (guard.isBlocked()) {
+                fillBlocked(chunk, results)
+                continue
+            }
             val chunkTexts = chunk.map { texts[it] }
             val grouped = requestBatch(chunkTexts, sourceLanguage, targetLanguage)
             if (grouped != null) {
@@ -128,12 +139,25 @@ class OnlineTranslationEngine(
                 onChunk?.invoke(chunk, chunkResults)
                 continue
             }
+            if (guard.isBlocked()) {
+                fillBlocked(chunk, results)
+                continue
+            }
             // 묶음 번역이 깨졌으면 그 묶음만 블록별로 다시 시도합니다.
             val fallback = chunk.map { requestSingle(texts[it], sourceLanguage, targetLanguage) }
             chunk.forEachIndexed { slot, index -> results[index] = fallback[slot] }
             onChunk?.invoke(chunk, fallback)
         }
         results
+    }
+
+    /** 거부 중인 동안의 묶음은 요청 없이 실패로 채웁니다. */
+    private fun fillBlocked(chunk: List<Int>, results: MutableList<Result<String>>) {
+        val seconds = (guard.remainingMs() / 1_000L).coerceAtLeast(1L)
+        val error = OnlineTranslationException(
+            "온라인 번역이 잠시 제한되었습니다(약 ${seconds}초 뒤 다시 시도)"
+        )
+        for (index in chunk) results[index] = Result.failure(error)
     }
 
     /** 묶음 번역. 구분자가 사라졌거나 응답이 깨졌으면 null(→ 개별 폴백). */
@@ -152,11 +176,22 @@ class OnlineTranslationEngine(
         }
 
         val joined = GoogleTranslateProtocol.batchText(texts)
-        val body = runCatching { fetcher.get(url(joined, sourceLanguage, targetLanguage)) }
-            .onFailure { Log.w(TAG, "묶음 번역 요청 실패: ${it.message}") }
-            .getOrNull()
-            ?: return null
+        val body = try {
+            fetcher.get(url(joined, sourceLanguage, targetLanguage))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            noteFailure(e)
+            Log.w(TAG, "묶음 번역 요청 실패: ${e.message}")
+            return null
+        }
+        if (looksLikeAutomatedQueryBlock(body)) {
+            guard.onBlocked()
+            Log.w(TAG, "서버가 자동 요청으로 보고 거부했습니다(잠시 쉼)")
+            return null
+        }
         val translated = GoogleTranslateResponse.parse(body) ?: return null
+        guard.onSuccess()
         val split = GoogleTranslateProtocol.splitBatch(translated, texts.size)
         if (split == null) {
             Log.w(TAG, "구분자가 유지되지 않아 개별 번역으로 넘어갑니다(블록 ${texts.size}개)")
@@ -174,18 +209,32 @@ class OnlineTranslationEngine(
         if (trimmed.isEmpty()) return Result.success("")
         return try {
             val body = fetcher.get(url(trimmed, sourceLanguage, targetLanguage))
+            if (looksLikeAutomatedQueryBlock(body)) {
+                guard.onBlocked()
+                return Result.failure(
+                    OnlineTranslationException("서버가 자동 요청으로 보고 거부했습니다")
+                )
+            }
             val translated = GoogleTranslateResponse.parse(body)
             if (translated.isNullOrBlank()) {
                 Result.failure(OnlineTranslationException("온라인 번역 응답을 읽지 못했습니다"))
             } else {
+                guard.onSuccess()
                 Result.success(translated)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
+            noteFailure(e)
             Log.w(TAG, "온라인 번역 실패: ${e.message}")
             Result.failure(e)
         }
+    }
+
+    /** 거부(429·403)면 잠시 쉬도록 기록합니다. */
+    private fun noteFailure(error: Throwable) {
+        val code = (error as? OnlineTranslationException)?.statusCode
+        if (code != null && isRateLimitedStatus(code)) guard.onBlocked()
     }
 
     private fun url(text: String, sourceLanguage: String, targetLanguage: String): String =

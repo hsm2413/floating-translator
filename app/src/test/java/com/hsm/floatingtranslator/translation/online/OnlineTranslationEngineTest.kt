@@ -46,6 +46,27 @@ class OnlineTranslationEngineTest {
     private fun engine(fetcher: OnlineTranslateFetcher) =
         OnlineTranslationEngine(fetcher = fetcher)
 
+    private fun engineWithGuard(fetcher: OnlineTranslateFetcher, guard: OnlineRequestGuard) =
+        OnlineTranslationEngine(fetcher = fetcher, guard = guard)
+
+    /** 항상 차단 페이지를 돌려주는 서버. */
+    private class BlockingFetcher(private val body: String) : OnlineTranslateFetcher {
+        var calls = 0
+        override suspend fun get(url: String): String {
+            calls++
+            return body
+        }
+    }
+
+    /** 항상 지정한 예외를 던지는 서버(429 등). */
+    private class FailingFetcher(private val error: Throwable) : OnlineTranslateFetcher {
+        var calls = 0
+        override suspend fun get(url: String): String {
+            calls++
+            throw error
+        }
+    }
+
     private fun texts(count: Int, length: Int = 5): List<String> =
         (0 until count).map { "b$it".padEnd(length, 'x') }
 
@@ -183,5 +204,51 @@ class OnlineTranslationEngineTest {
 
         assertEquals(1, fetcher.urls.size)
         assertEquals(input.map { "역:$it" }, results.map { it.getOrNull() })
+    }
+
+    // ------------------------------------------------------------------ 서버 거부 시 물러서기
+
+    @Test
+    fun aBlockPageStopsFurtherRequestsForTheCooldown() = runBlocking {
+        val fetcher = BlockingFetcher("<html><title>Sorry...</title>automated queries</html>")
+        var now = 0L
+        val guard = OnlineRequestGuard(clock = { now }, cooldownMs = 60_000L)
+
+        val results = engineWithGuard(fetcher, guard).translateBatch(texts(90), "en", "ko")
+
+        assertEquals("차단을 본 즉시 멈춥니다(나머지 4묶음은 보내지 않음)", 1, fetcher.calls)
+        assertTrue(results.all { it.isFailure })
+        assertTrue(
+            results.first().exceptionOrNull()?.message?.contains("제한") == true
+        )
+
+        now += 60_000L
+        engineWithGuard(fetcher, guard).translateBatch(texts(3), "en", "ko")
+        assertTrue("쉰 뒤에는 다시 시도합니다", fetcher.calls > 1)
+    }
+
+    @Test
+    fun httpRateLimitIsTreatedAsABlock() = runBlocking {
+        val fetcher = FailingFetcher(
+            OnlineTranslationException("온라인 번역 응답 오류(HTTP 429)", statusCode = 429)
+        )
+        val guard = OnlineRequestGuard(clock = { 0L }, cooldownMs = 60_000L)
+
+        val results = engineWithGuard(fetcher, guard).translateBatch(texts(90), "en", "ko")
+
+        assertEquals("429 한 번이면 개별 폴백도 하지 않습니다", 1, fetcher.calls)
+        assertTrue(results.all { it.isFailure })
+    }
+
+    @Test
+    fun aPlainNetworkErrorStillFallsBackInsteadOfBackingOff() = runBlocking {
+        val fetcher = FailingFetcher(IOException("연결 실패"))
+        val guard = OnlineRequestGuard(clock = { 0L }, cooldownMs = 60_000L)
+
+        val results = engineWithGuard(fetcher, guard).translateBatch(listOf("하나", "둘"), "en", "ko")
+
+        assertEquals("묶음 1 + 개별 2", 3, fetcher.calls)
+        assertTrue(results.all { it.isFailure })
+        assertTrue("일반 네트워크 오류는 쉬지 않습니다", !guard.isBlocked())
     }
 }
