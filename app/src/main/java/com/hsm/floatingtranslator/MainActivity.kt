@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 지난번에 앱이 꺼졌다면 원인 한 줄을 보여 줍니다. 사용자가 이 화면을 캐처해 보내면
+     * 지난번에 앱이 꺼졌다면 원인 한 줄을 보여 줍니다. 사용자가 이 화면을 캡처해 보내면
      * 다음 수정에 바로 쓸 수 있습니다. 같은 오류로 두 번 이상 방해하지 않습니다.
      */
     private fun showLastCrashIfAny() {
@@ -104,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    /** 화면 조작 하나가 예약을 내지 않고 앱이 깨지는 것을 막습니다. */
+    /** 화면 조작 하나가 예외로 앱을 깨뜨리지 않게 감싸는 도구. */
     private inline fun guard(what: String, block: () -> Unit) {
         try {
             block()
