@@ -23,8 +23,8 @@ object ScreenTextReader {
 
     private const val TAG = "ScreenTextReader"
 
-    /** 너무 깊거나 큰 트리에서 멈추기 위한 안전장치. */
-    private const val MAX_NODES = 2_500
+    /** 너무 깊거나 큰 트리에서 멈추기 위한 안전장치(기본값). */
+    const val DEFAULT_MAX_NODES = 2_500
 
     /** 한 번에 모으는 블록 상한(병합 전). */
     private const val MAX_BLOCKS = 160
@@ -40,6 +40,7 @@ object ScreenTextReader {
      * @param contentTop      상태바 아래 = 번역을 그릴 수 있는 위쪽 경계.
      * @param contentBottom   내비게이션바 위 = 번역을 그릴 수 있는 아래쪽 경계.
      * @param minBlockSizePx  이보다 작은 사각형은 글자로 보지 않습니다.
+     * @param maxNodes        순회할 노드 상한. 게임처럼 트리가 큰 앱에서 IPC 가 몰리지 않게 합니다.
      */
     fun collectBlocks(
         root: AccessibilityNodeInfo?,
@@ -47,7 +48,8 @@ object ScreenTextReader {
         screen: Rect,
         contentTop: Int,
         contentBottom: Int,
-        minBlockSizePx: Int
+        minBlockSizePx: Int,
+        maxNodes: Int = DEFAULT_MAX_NODES
     ): List<ScreenBlock> {
         if (root == null) return emptyList()
 
@@ -57,7 +59,7 @@ object ScreenTextReader {
         var visited = 0
         val screenArea = screen.width().toLong() * screen.height().coerceAtLeast(1)
 
-        while (queue.isNotEmpty() && visited < MAX_NODES && out.size < MAX_BLOCKS) {
+        while (queue.isNotEmpty() && visited < maxNodes && out.size < MAX_BLOCKS) {
             val node = queue.removeFirst()
             visited++
 

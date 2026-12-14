@@ -19,11 +19,11 @@
 | 플로팅 컨트롤 (`overlay_floating_control.xml`) | 화면 위 필 형태 컨트롤. **번역 동그라미**(탭=즉시 번역, 끌기=이동·가장자리 스냅) + **실시간 켜짐/꺼짐 칩** + **눈 아이콘(번역문만 지우기)** + **× (플로팅 끄기)** |
 | `TranslatorAccessibilityService` | 접근성 이벤트 → 디바운스 → 화면 글자·좌표 수집 → 번역 → 오버레이 그리기. 컨트롤·오버레이 창도 이 서비스가 직접 관리 |
 | `overlay/TranslationOverlayView` | 화면 전체 투명 뷰. 블록의 `Rect` 위치에 반투명 둥근 박스 + 흰 번역문을 그리고, 번역문 길이에 맞춰 글자 크기를 줄여 박스 안에 맞춤 |
-| `access/ScreenTextReader` | 접근성 트리에서 **글자 + `getBoundsInScreen` 좌표** 수집(리프 노드만, 내 앱·비밀번호·주소창·시스템 바 제외) |
-| `access/ScreenBlock`, `ScreenBlockMerger` | 블록 모델과 병합 규칙: 같은 줄 합치기, 부모/자식·OCR 중복 제거, 겹침 비율 계산 — 안드로이드 API 없이 시험 가능한 순수 로직 |
+| `access/ScreenTextReader` | 접근성 트리에서 **글자 + `getBoundsInScreen` 좌표** 수집(리프 노드만, 내 앱·비밀번호·주소창·시스템 바 제외) || `access/ScreenBlock`, `ScreenBlockMerger` | 블록 모델과 병합 규칙: 같은 줄 합치기, 부모/자식·OCR 중복 제거, 겹침 비율 계산 — 안드로이드 API 없이 시험 가능한 순수 로직 |
 | `access/ScreenTextFilter` | URL·추적 파라미터 판별, 기호/중복 토큰 정리, **한국어·숫자 블록 제외**, 같은 화면 판단(단어 겹침) — 순수 로직 |
 | `ocr/TextRecognizerFactory` | ML Kit 문자 체계별 인식기 생성 + **줄 단위 `boundingBox` → 화면 좌표** 블록 변환 |
 | `translation/TranslationEngine` | 번역 엔진 인터페이스. 기본 구현은 `MlKitTranslationEngine` |
+| `util/ReadPacer`, `util/ScreenshotBudget`, `util/BitmapMemory` | 실시간 읽기 간격·스크린샷 간격/실패 물러서기·스크린샷 메모리 점검 — 게임처럼 이벤트가 잦은 화면에서 앱이 죽지 않게 묶는 규칙(순수 로직, 단위 테스트 대상) |
 
 지원 원본 언어(화면 글자 인식 기준): 영어, 일본어, 중국어(간체), 스페인어, 프랑스어, 독일어, 이탈리아어, 포르투갈어, 베트남어, 인도네시아어, 터키어, 네덜란드어, 폴란드어, 힌디어.
 → ML Kit 텍스트 인식이 지원하는 문자 체계(Latin / Japanese / Chinese / Korean / Devanagari)에 맞춘 목록입니다. 러시아어·태국어·아랍어처럼 ML Kit 인식기가 없는 언어는 목록에서 제외했습니다.
@@ -92,8 +92,11 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 [스크롤 / 화면 전환]  (TYPE_VIEW_SCROLLED · TYPE_WINDOW_STATE_CHANGED)
    → 떠 있던 번역문 즉시 제거
-   → 700ms 디바운스 (움직임이 멈춘 뒤) · 최소 900ms 간격
-[내용 변경] (TYPE_WINDOW_CONTENT_CHANGED) → 700ms 디바운스 후 다시 읽기
+   → 움직임이 멈출 때까지 대기(700ms), 이벤트가 끊이지 않아도 2초 뒤에는 한 번 읽기
+[내용 변경] (TYPE_WINDOW_CONTENT_CHANGED) → 같은 대기 규칙
+   ↓
+읽기 간격(ReadPacer): 0.9초 기본 / 스크린샷을 쓴 읽기 2.4초 / 오래 걸린 읽기의 두 배 / 최대 6초
+   · 같은 화면이 반복되면 간격을 1.6배씩 늘려 물러서고, 새 화면이면 되돌림
    ↓
 접근성 트리 순회로 글자 + 화면 좌표 수집 (ScreenTextReader)
    · 리프 텍스트 노드만(부모/자식 중복 방지), isVisibleToUser 만
@@ -103,8 +106,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    ↓
 노드 글자가 부족하면(40자 미만) 또는 동그라미를 직접 누르면:
    · 내 오버레이·컨트롤을 0.16초 숨기고 AccessibilityService.takeScreenshot (API 30+)
+   · 스크린샷은 자동 4초 / 수동 1.5초 간격으로 제한하고, 실패하면 2초→4초→…→30초 물러섬
+   · 화면 전체 비트맵(3200×2000 이면 약 25.6MB)을 만들기 전에 힙 여유를 확인하고,
+     부족하면 OCR만 건너뜀 — 취소·타임아웃된 캡처의 비트맵도 반드시 회수
    · ML Kit Text Recognition → 줄별 boundingBox + 텍스트
-   · 노드 블록과 겹치는 OCR 줄은 버리고, 노드가 없는 이미지 글자만 보완 (4초 스로틀)
    ↓
 이미 한국어이거나 숫자·기호뿐인 블록 제외 (ScreenTextFilter.isTranslatable)
    ↓
@@ -120,9 +125,10 @@ TranslationOverlayView: 각 블록의 원래 Rect 위에 반투명 둥근 박스
 - **좌표계 정합**: 접근성 `getBoundsInScreen()`과 스크린샷 `boundingBox`는 모두 **물리 화면 (0,0) 기준**입니다. 오버레이 창은 `MATCH_PARENT` + `FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`, API 30+에서 `setFitInsetsTypes(0)`, 컷아웃 모드 `ALWAYS`(API 30+) / `SHORT_EDGES`(API 28+)로 화면 전체를 덮습니다. 그래서 상태바 높이만큼 밀리지 않고 원문 글자 위에 정확히 겹칩니다. 혹시 창이 (0,0)에 붙지 않는 기기에서는 `getLocationOnScreen()`만큼 캔버스를 되돌려 보정합니다.
 - **터치 통과**: 오버레이는 `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`(터치·포커스 모두 통과), 접근성 트리에서도 제외(`IMPORTANT_FOR_ACCESSIBILITY_NO`). 플로팅 컨트롤만 터치를 받습니다.
 - **가독성**: 배경 `#D9181A20`(어두운 반투명) + 흰 글자 + 얇은 테두리. 번역문은 박스 폭·높이에 맞춰 글자 크기를 자동으로 줄이고(최소 약 7.5sp), 그래도 넘치면 말줄임.
-- **실시간 부하 제어**: 디바운스 700ms + 최소 900ms 간격 + 동일 화면 서명 스킵 + 번역 캐시(400개) + 스크린샷 OCR 4초 스로틀. 내 앱·시스템 UI·키보드 이벤트는 무시합니다.
+- **실시간 부하 제어**: 디바운스 700ms(최대 2초 지연) + 적응형 읽기 간격(0.9~6초) + 동일 화면 서명 스킵·물러서기 + 번역 캐시(400개) + 스크린샷 4초 스로틀/실패 백오프. 내 앱·시스템 UI·키보드 이벤트는 무시합니다. 번역 루프와 문자 인식은 기본 디스패처에서 돌리고, 오버레이 다시 그리기는 프레임당 한 번으로 모읍니다.
 - **화면 하나의 번역 상한**: 한 번에 최대 90블록(읽기 순서). 목록이 아주 긴 화면은 위에서부터 번역합니다.
 - **종료**: `onUnbind`/`onDestroy`에서 두 창 제거, 인식기·번역 엔진 해제.
+- **게임·고해상도 태블릿 안정화(v3.0.1)**: 게임은 화면에 접근성 글자 노드가 없어서 매 읽기가 스크린샷 OCR로 넘어갑니다. 이때 (1) 캡처 도중 다음 이벤트가 작업을 취소하면 숨긴 오버레이가 되돌아오지 않고 비트맵이 회수되지 않던 문제, (2) 화면 전체 비트맵 할당이 `OutOfMemoryError`로 터지면 서비스 프로세스가 그대로 죽던 문제를 없앴습니다. 캡처는 취소되지 않는 구간에서 수행하고, 비트맵 소유권을 한 곳에서 정리하며, 할당 전에 힙 여유를 확인합니다.
 
 ---
 
@@ -160,6 +166,7 @@ interface TranslationEngine : AutoCloseable {
 | `번역하지 못했어요` | 네트워크(첫 모델 다운로드) 확인. 받은 언어라면 기기 재부팅 후 다시 시도 |
 | 화면이 아주 잠깐 가려짐 | 수동 번역 시 내 오버레이를 숨기고 찍는 정상 동작(약 0.16초) |
 | 보안 화면(은행·DRM 영상)에서 안 됨 | `FLAG_SECURE` 창은 스크린샷이 막히고, 접근성 노드에도 글자가 없을 수 있습니다 |
+| **게임과 함께 쓰면 앱이 자주 꺼짐 / 컨트롤이 사라짐** | v3.0.1에서 고쳤습니다(캡처 취소 시 오버레이가 숨은 채로 남고 비트맵이 회수되지 않던 문제 + 화면 전체 비트맵 OOM). 업데이트 후에도 게임이 무거우면 실시간 대신 동그라미 탭으로 쓰거나, 설정 ▸ 앱 ▸ 플로팅 번역 ▸ 배터리에서 ‘제한 없음’으로 두세요 |
 
 로그: Logcat 에서 `TranslatorAccessibility`, `ScreenTextReader` 태그를 필터로 잡으면 됩니다.
 
@@ -192,13 +199,14 @@ floating-translator/
 │     │  ├─ ocr/TextRecognizerFactory.kt
 │     │  ├─ overlay/TranslationOverlayView.kt
 │     │  ├─ translation/TranslationEngine.kt, MlKitTranslationEngine.kt, TranslationEngines.kt
-│     │  └─ util/AppPrefs.kt, TranslatorStatus.kt
+│     │  └─ util/AppPrefs.kt, TranslatorStatus.kt, ReadPacer.kt, ScreenshotBudget.kt, BitmapMemory.kt
 │     └─ res/
 │        ├─ xml/accessibility_service_config.xml
 │        ├─ layout/activity_main.xml, overlay_floating_control.xml, item_dropdown.xml
 │        ├─ drawable/ (버튼·칩·컨트롤·아이콘 벡터/도형)
 │        ├─ values/ (strings, colors, themes, styles), values-night/
 │        └─ mipmap-anydpi-v26/ (어댑티브 런처 아이콘)
+├─ app/src/test/java/com/hsm/floatingtranslator/ (JVM 단위 테스트: 필터·간격·메모리 규칙)
 └─ README.md
 ```
 
@@ -208,6 +216,7 @@ floating-translator/
 
 - 모듈 빌드: `./gradlew :app:assembleDebug`
 - 린트: `./gradlew :app:lintDebug`
+- 단위 테스트: `./gradlew :app:testDebugUnitTest` (JVM, 안드로이드 기기 불필요)
 - APK가 큰 이유(디버그 기준 실측 약 37.9MB · arm64 전용): ML Kit 텍스트 인식·번역의 **네이티브 라이브러리**가 들어 있기 때문입니다. ABI를 모두 넣으면 약 115MB가 됩니다.
 
 ### ABI 줄이기 (경량 빌드)
@@ -222,6 +231,17 @@ floating-translator/
 ---
 
 ## 12. 변경 이력
+
+### v3.0.1 (versionCode 5) — 게임·고해상도 화면에서 튕기던 문제 수정
+- **스크린샷 비트맵 누수 수정**: 캡처 도중 화면 이벤트로 작업이 취소되면 `takeScreenshot` 콜백이 만든 화면 전체 비트맵을 아무도 회수하지 않았습니다(갤럭시 S22+ 약 10MB, 샤오신패드 프로 13 약 25.6MB). 게임처럼 이벤트가 끊임없는 화면에서는 거의 매번 발생해 메모리가 쌓였습니다. 이제 받은 비트맵의 주인을 한 곳에서 정해, 소비자에게 넘기거나 취소·타임아웃 시 그 자리에서 `recycle()` 합니다.
+- **`OutOfMemoryError` 로 프로세스가 죽던 경로 수정**: 비트맵 변환의 예외 처리가 `Exception` 만 잡아, 메모리 부족으로 터지는 `OutOfMemoryError` 가 접근성 서비스 프로세스를 그대로 종료했습니다. 이제 콜백·읽기 파이프라인·`onDraw`·이벤트 처리에서 `Throwable` 까지 잡고, 부족하면 오버레이를 닫고 캐시를 비워 복구합니다.
+- **할당 전 메모리 점검**: 화면 크기×4바이트의 비트맵을 만들기 전에 힙 여유(1.5배)를 확인하고, 부족하면 OCR만 건너뜁니다(노드 글자·번역은 그대로). `android:largeHeap="true"` 도 함께 지정했습니다.
+- **캡처 취소 시 컨트롤이 사라지던 문제 수정**: 숨김→0.16초 대기→캡처→복구가 `finally` 밖에 있어, 대기 중 취소되면 오버레이와 컨트롤이 투명한 채로 남았습니다. 이제 캡처 전체를 취소되지 않는 구간(`NonCancellable`)에서 수행하고, 진행 중인 캡처는 이벤트가 와도 취소하지 않습니다(끝난 뒤 한 번만 다시 읽기).
+- **실시간 읽기 폭주·기아 수정**: 이벤트마다 디바운스를 처음부터 다시 세어 이벤트가 계속 오면 읽기가 아예 실행되지 않았습니다. 이제 최대 2초까지만 미루고(`REALTIME_MAX_DEFER_MS`), 간격은 `ReadPacer` 가 관리합니다(0.9초 기본, 스크린샷을 쓴 읽기 2.4초, 오래 걸린 읽기의 두 배, 최대 6초, 같은 화면 반복 시 1.6배 물러서기).
+- **스크린샷 간격·실패 처리**: 자동 4초에 더해 수동(동그라미 탭)도 1.5초 간격을 지키고, 실패하면 2초→4초→…→30초로 물러섭니다(`ScreenshotBudget`). ‘너무 잦음’으로 거절당한 경우는 실패로 누적하지 않습니다.
+- **메인 스레드 부하 감소**: 블록 번역과 문자 인식을 기본 디스패처로 옮기고, 오버레이 다시 그리기를 프레임당 한 번(`postInvalidateOnAnimation`)으로 모았습니다. 고해상도 태블릿에서 블록마다 화면 전체를 다시 그리던 GPU 부하가 사라집니다.
+- **접근성 설정 정리**: 쓰지 않던 `flagRetrieveInteractiveWindows` 를 뺐습니다. 노드 순회 상한은 자동 1,200 / 수동 2,500 으로 나눴습니다.
+- **단위 테스트 추가**: `app/src/test` 에 `ScreenTextFilter`·`ReadPacer`·`ScreenshotBudget`·`BitmapMemory` 테스트 34개.
 
 ### v3.0.0 (versionCode 4) — 제자리(In-Place) 화면 번역
 - **가운데 결과 카드 제거 → 화면 전체 제자리 오버레이**: 번역문이 원문 글자 자리(접근성 `boundsInScreen` / OCR `boundingBox`)에 반투명 둥근 박스로 겹쳐 그려집니다. 오버레이는 터치를 통과해 뒤의 앱을 그대로 쓸 수 있습니다.

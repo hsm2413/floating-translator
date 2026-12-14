@@ -11,8 +11,8 @@ android {
         applicationId = "com.hsm.floatingtranslator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "3.0.0"
+        versionCode = 5
+        versionName = "3.0.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -68,6 +68,13 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    testOptions {
+        unitTests {
+            // 순수 로직(ScreenTextFilter·ReadPacer·ScreenshotBudget·BitmapMemory)을 JVM에서 시험합니다.
+            all { test -> test.testLogging { events("passed", "failed", "skipped") } }
+        }
+    }
 }
 
 dependencies {
@@ -93,4 +100,7 @@ dependencies {
 
     // ML Kit on-device translation
     implementation("com.google.mlkit:translate:17.0.3")
+
+    // JVM 단위 테스트
+    testImplementation("junit:junit:4.13.2")
 }

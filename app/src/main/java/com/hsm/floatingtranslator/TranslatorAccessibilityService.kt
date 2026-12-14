@@ -42,11 +42,15 @@ import com.hsm.floatingtranslator.overlay.TranslationOverlayView
 import com.hsm.floatingtranslator.translation.TranslationEngine
 import com.hsm.floatingtranslator.translation.TranslationEngines
 import com.hsm.floatingtranslator.util.AppPrefs
+import com.hsm.floatingtranslator.util.BitmapMemory
+import com.hsm.floatingtranslator.util.ReadPacer
+import com.hsm.floatingtranslator.util.ScreenshotBudget
 import com.hsm.floatingtranslator.util.TranslatorStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -58,6 +62,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -87,14 +92,24 @@ class TranslatorAccessibilityService : AccessibilityService() {
         /** 화면 움직임이 멈춘 뒤 이만큼 기다렸다가 다시 읽습니다. */
         private const val REALTIME_DEBOUNCE_MS = 700L
 
-        /** 이벤트가 아무리 많아도 자동 읽기는 이 간격에 한 번만. */
-        private const val REALTIME_MIN_INTERVAL_MS = 900L
-
-        /** 스크린샷 OCR 보완은 화면을 잠깐 가리므로 이 간격으로 제한합니다. */
-        private const val OCR_FALLBACK_MIN_INTERVAL_MS = 4_000L
+        /**
+         * 이벤트가 끊이지 않아도 이 시간이 지나면 한 번은 읽습니다.
+         * 게임처럼 내용 변경 이벤트가 계속 오는 화면에서 디바운스가 끝없이 미뤄져
+         * 실시간 번역이 아예 멈추던 문제를 막습니다.
+         */
+        private const val REALTIME_MAX_DEFER_MS = 2_000L
 
         private const val HIDE_BEFORE_CAPTURE_MS = 160L
         private const val CAPTURE_TIMEOUT_MS = 1_500L
+
+        /** 스크린샷 요청이 응답 없이 끝났을 때의 표시(원인 코드 아님). */
+        private const val SCREENSHOT_TIMEOUT = -1
+
+        /** 자동 읽기의 접근성 노드 순회 상한. 게임처럼 트리가 큰 앱에서 IPC 폭주를 막습니다. */
+        private const val AUTO_MAX_NODES = 1_200
+
+        /** 사용자가 직접 눌렀을 때는 더 넓게 읽습니다. */
+        private const val MANUAL_MAX_NODES = 2_500
 
         /** 노드에서 읽은 글자가 이보다 적으면 "글자가 적은 화면"으로 보고 OCR을 보완합니다. */
         private const val NODE_TEXT_MIN_CHARS = 40
@@ -161,8 +176,19 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     private var controlDragged = false
 
-    private var lastRealtimeAt = 0L
-    private var lastOcrFallbackAt = 0L
+    /** 실시간 읽기 간격(무거운 읽기·같은 화면 반복에 적응). */
+    private val pacer = ReadPacer()
+
+    /** 스크린샷 OCR 의 최소 간격과 실패 후 물러서기. */
+    private val screenshotBudget = ScreenshotBudget()
+
+    /**
+     * 스크린샷을 찍는 중인지. 이 동안 들어온 이벤트는 진행 중인 캡처를 취소하지 않고
+     * "끝나면 한 번 더 읽기"로만 기록합니다.
+     */
+    @Volatile
+    private var captureInFlight = false
+    private var readAfterCapture = false
 
     /** 같은 문구를 여러 번 번역하지 않도록(목록·반복 UI에서 즉시 표시). */
     private val translationCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
@@ -185,6 +211,10 @@ class TranslatorAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instanceRef = this
+        // 서비스를 껐다 켠 뒤 다시 연결될 수 있으므로 종료 상태를 되돌립니다.
+        shuttingDown = false
+        captureInFlight = false
+        readAfterCapture = false
         serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         translationEngine = TranslationEngines.create(this)
@@ -207,7 +237,16 @@ class TranslatorAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || shuttingDown) return
         if (!floatingVisible || !realtimeEnabled) return
+        try {
+            handleAccessibilityEvent(event)
+        } catch (t: Throwable) {
+            // 이벤트 처리 중 어떤 예외가 나도 서비스 프로세스는 살립니다.
+            // (여기서 예외가 빠져나가면 앱이 통째로 종료됩니다.)
+            Log.e(TAG, "접근성 이벤트 처리 실패", t)
+        }
+    }
 
+    private fun handleAccessibilityEvent(event: AccessibilityEvent) {
         val eventType = event.eventType
         if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
@@ -237,15 +276,19 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // 회전하면 좌표계가 바뀌므로 이전 번역문을 모두 버리고 새 화면을 읽습니다.
-        clearForScreenChange()
-        controlView?.let { view ->
-            controlParams?.let { params ->
-                clampToScreen(params, view)
-                safeUpdateViewLayout(view, params)
+        try {
+            // 회전하면 좌표계가 바뀌므로 이전 번역문을 모두 버리고 새 화면을 읽습니다.
+            clearForScreenChange()
+            controlView?.let { view ->
+                controlParams?.let { params ->
+                    clampToScreen(params, view)
+                    safeUpdateViewLayout(view, params)
+                }
             }
+            if (floatingVisible && realtimeEnabled) scheduleRealtimeRead()
+        } catch (t: Throwable) {
+            Log.e(TAG, "화면 회전 처리 실패", t)
         }
-        if (floatingVisible && realtimeEnabled) scheduleRealtimeRead()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -394,8 +437,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
                 safeUpdateViewLayout(view, params)
             }
             true
-        } catch (e: Exception) {
-            Log.e(TAG, "플로팅 컨트롤을 띄우지 못했습니다(오버레이 권한?)", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "플로팅 컨트롤을 띄우지 못했습니다(오버레이 권한?)", t)
             toast(getString(R.string.permission_needed_overlay))
             false
         }
@@ -562,8 +605,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
             overlayView = view
             overlayParams = params
             view
-        } catch (e: Exception) {
-            Log.e(TAG, "번역 오버레이를 띄우지 못했습니다", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "번역 오버레이를 띄우지 못했습니다", t)
             toast(getString(R.string.permission_needed_overlay))
             null
         }
@@ -598,15 +641,40 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     // ------------------------------------------------------------------ real-time read
 
+    /**
+     * 화면 움직임이 멈춘 뒤(최대 [REALTIME_MAX_DEFER_MS]) 화면을 읽습니다.
+     *
+     * 이벤트마다 작업을 취소하고 새로 만드는 구조는 게임처럼 이벤트가 잦은 앱에서
+     * (1) 디바운스가 끝없이 미뤄져 읽기가 아예 실행되지 않고 (2) 코루틴 객체만 쌓입니다.
+     * 그래서 최대 대기 시간을 두고, 읽기 시작 간격은 [pacer] 가 관리합니다.
+     */
     private fun scheduleRealtimeRead(immediate: Boolean = false) {
         if (!floatingVisible || !realtimeEnabled || shuttingDown) return
+        val now = SystemClock.elapsedRealtime()
+        pacer.onEvent(now)
+
+        if (captureInFlight) {
+            // 스크린샷을 찍는 중이면 취소하지 않습니다. 캡처가 끝난 뒤 한 번만 다시 읽습니다.
+            // (취소하면 숨긴 오버레이가 그대로 남고 비트맵이 새어 나갑니다.)
+            readAfterCapture = true
+            return
+        }
+
         realtimeJob?.cancel()
         realtimeJob = serviceScope.launch {
-            if (!immediate) delay(REALTIME_DEBOUNCE_MS)
-            val sinceLast = SystemClock.elapsedRealtime() - lastRealtimeAt
-            if (sinceLast < REALTIME_MIN_INTERVAL_MS) {
-                delay(REALTIME_MIN_INTERVAL_MS - sinceLast)
+            if (!immediate) {
+                val startedAt = SystemClock.elapsedRealtime()
+                while (true) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val quiet = nowMs - pacer.lastEventAtMs
+                    val deferred = nowMs - startedAt
+                    if (quiet >= REALTIME_DEBOUNCE_MS || deferred >= REALTIME_MAX_DEFER_MS) break
+                    delay((REALTIME_DEBOUNCE_MS - quiet).coerceIn(60L, 200L))
+                }
             }
+            val wait = pacer.remainingIntervalMs(SystemClock.elapsedRealtime())
+            if (wait > 0) delay(wait)
+            if (shuttingDown || !floatingVisible || !realtimeEnabled) return@launch
             readAndTranslate(manual = false)
         }
     }
@@ -631,14 +699,17 @@ class TranslatorAccessibilityService : AccessibilityService() {
     private suspend fun readAndTranslate(manual: Boolean) {
         workMutex.withLock {
             if (shuttingDown) return
+            val startedAt = SystemClock.elapsedRealtime()
+            pacer.onReadStart(startedAt)
             setControlBusy(true)
+            var usedOcr = false
             try {
                 val screen = screenSize()
                 val safe = safeArea()
                 val screenRect = Rect(0, 0, screen.x, screen.y)
                 val minBlockSize = dp(MIN_BLOCK_SIZE_DP)
 
-                val root = rootInActiveWindow
+                val root = runCatching { rootInActiveWindow }.getOrNull()
                 var nodeBlocks = if (root == null) {
                     emptyList()
                 } else {
@@ -649,7 +720,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
                             screen = screenRect,
                             contentTop = safe.top,
                             contentBottom = safe.bottom,
-                            minBlockSizePx = minBlockSize
+                            minBlockSizePx = minBlockSize,
+                            maxNodes = if (manual) MANUAL_MAX_NODES else AUTO_MAX_NODES
                         )
                     }
                 }
@@ -661,17 +733,12 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
                 var blocks = nodeBlocks
                 if (wantsOcr) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (manual || now - lastOcrFallbackAt >= OCR_FALLBACK_MIN_INTERVAL_MS) {
-                        lastOcrFallbackAt = now
-                        val bitmap = captureScreen()
-                        if (bitmap != null) {
-                            val ocrBlocks = try {
-                                recognizeBlocks(bitmap, screen, safe, minBlockSize)
-                            } finally {
-                                bitmap.recycle()
-                            }
-                            blocks = ScreenBlockMerger.mergeWithOcr(nodeBlocks, ocrBlocks)
+                    // 간격·메모리 여유·실패 물러서기를 확인하고, 비트맵은 항상 회수합니다.
+                    val ocrResult = ocrBlocks(manual, screen, safe, minBlockSize)
+                    if (ocrResult != null) {
+                        usedOcr = true
+                        if (ocrResult.isNotEmpty()) {
+                            blocks = ScreenBlockMerger.mergeWithOcr(nodeBlocks, ocrResult)
                         }
                     }
                 }
@@ -684,29 +751,54 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
                 val signature = ScreenTextReader.normalize(blocks.joinToString("\u0001") { it.text })
                 if (!manual) {
-                    if (signature == lastScreenSignature && overlayHasTranslations()) return
+                    if (signature == lastScreenSignature && overlayHasTranslations()) {
+                        // 같은 화면: 다음 읽기 간격을 늘려 물러섭니다.
+                        pacer.onSameScreen()
+                        return
+                    }
                     val suppressed = suppressedSignature
                     if (suppressed != null &&
                         ScreenTextFilter.similarity(signature, suppressed) >= SAME_SCREEN_SIMILARITY
                     ) {
+                        pacer.onSameScreen()
                         return
                     }
                 }
 
                 lastScreenSignature = signature
-                lastRealtimeAt = SystemClock.elapsedRealtime()
+                pacer.onNewScreen()
                 suppressedSignature = null
 
                 showTranslations(blocks, manual)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "화면 읽기/번역 실패", e)
+            } catch (t: Throwable) {
+                // Exception 뿐 아니라 OutOfMemoryError 까지 막습니다.
+                // 여기서 빠져나가면 접근성 서비스 프로세스가 그대로 종료됩니다.
+                Log.e(TAG, "화면 읽기/번역 실패", t)
+                if (t is OutOfMemoryError) recoverFromOutOfMemory()
                 if (manual) toast(getString(R.string.ocr_failed))
             } finally {
                 setControlBusy(false)
+                pacer.onReadFinished(SystemClock.elapsedRealtime() - startedAt, usedOcr)
+                if (readAfterCapture) {
+                    readAfterCapture = false
+                    mainHandler.post { scheduleRealtimeRead() }
+                }
             }
         }
+    }
+
+    /**
+     * 메모리 부족에서 복구합니다. 화면 전체를 덮는 오버레이 창을 먼저 닫아 큰 버퍼를 돌려주고,
+     * 번역 캐시를 비우고, 다음 읽기 간격을 늘립니다.
+     */
+    private fun recoverFromOutOfMemory() {
+        synchronized(translationCache) { translationCache.clear() }
+        removeOverlay()
+        pacer.onSameScreen()
+        pacer.onSameScreen()
+        Log.w(TAG, "메모리 부족에서 복구: 오버레이를 닫고 번역 캐시를 비웠습니다")
     }
 
     /**
@@ -727,17 +819,24 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
         var drawn = 0
         var failed = 0
-        for (index in items.indices) {
-            coroutineContext.ensureActive()
-            if (!view.isCurrent(generation)) return
+        // 블록 번역은 메인 스레드가 아니라 기본 디스패처에서 돌립니다. 게임처럼 화면이 바쁜
+        // 상황에서 번역 작업이 메인(UI) 스레드에 쌓이지 않게 하고, 화면 갱신만 메인으로 넘깁니다.
+        withContext(Dispatchers.Default) {
+            for (index in items.indices) {
+                ensureActive()
+                if (!view.isCurrent(generation)) return@withContext
 
-            val translated = translateBlock(items[index].original, source)
-            if (translated.isNullOrBlank()) {
-                failed++
-                continue
+                val translated = translateBlock(items[index].original, source)
+                if (translated.isNullOrBlank()) {
+                    failed++
+                    continue
+                }
+                val applied = withContext(Dispatchers.Main.immediate) {
+                    view.updateTranslation(generation, index, translated)
+                }
+                if (!applied) return@withContext
+                drawn++
             }
-            if (!view.updateTranslation(generation, index, translated)) return
-            drawn++
         }
 
         if (drawn == 0) {
@@ -816,51 +915,154 @@ class TranslatorAccessibilityService : AccessibilityService() {
         return created
     }
 
-    /** OCR용 스크린샷. 내 오버레이·컨트롤을 잠깐 숨겨 원래 화면만 찍습니다(API 30+). */
-    private suspend fun captureScreen(): Bitmap? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    /** 스크린샷 결과. [bitmap] 이 null 이면 실패이고 [errorCode] 가 원인입니다(0 = 알 수 없음). */
+    private class CaptureOutcome(val bitmap: Bitmap?, val errorCode: Int)
+
+    /**
+     * 노드 글자가 부족한 화면(게임·이미지·웹툰·캔버스)을 스크린샷 OCR 로 보완합니다.
+     *
+     * @return null 이면 "시도하지 않음"(간격 제한·메모리 부족), 빈 목록이면 "시도했지만 글자 없음".
+     */
+    private suspend fun ocrBlocks(
+        manual: Boolean,
+        screen: Point,
+        safe: Rect,
+        minBlockSize: Int
+    ): List<ScreenBlock>? {
+        val now = SystemClock.elapsedRealtime()
+        if (!screenshotBudget.shouldCapture(now, manual)) {
+            Log.d(TAG, "스크린샷 간격 제한으로 OCR 생략 (manual=$manual)")
+            return null
+        }
+        if (!BitmapMemory.canAllocate(
+                availableBytes = BitmapMemory.availableHeapBytes(),
+                widthPx = screen.x,
+                heightPx = screen.y
+            )
+        ) {
+            // 할당하면 OutOfMemoryError 로 프로세스가 죽을 수 있는 상황: OCR 만 건너뜁니다.
+            Log.w(TAG, "힙 여유 부족으로 OCR 생략 (${screen.x}x${screen.y})")
+            return null
+        }
+
+        screenshotBudget.recordAttempt(now)
+        var bitmap: Bitmap? = null
+        return try {
+            // 캡처는 취소되지 않는 구간에서 합니다. 게임처럼 이벤트가 잦은 앱에서는 캡처 도중
+            // 취소가 잦은데, 그때 숨긴 오버레이가 돌아오지 않고 비트맵이 새어 나갔습니다.
+            val outcome = withContext(NonCancellable) { captureScreen() }
+            val shot = outcome.bitmap
+            if (shot == null) {
+                screenshotBudget.recordFailure(SystemClock.elapsedRealtime(), outcome.errorCode)
+                return emptyList()
+            }
+            bitmap = shot
+            screenshotBudget.recordSuccess()
+            coroutineContext.ensureActive()
+            // 문자 인식도 메인 스레드가 아니라 기본 디스패처에서(게임과 함께 쓸 때 UI 스레드를 비워 둡니다).
+            withContext(Dispatchers.Default) {
+                recognizeBlocks(shot, screen, safe, minBlockSize)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.e(TAG, "스크린샷 OCR 실패", t)
+            emptyList()
+        } finally {
+            bitmap?.let { runCatching { it.recycle() } }
+        }
+    }
+
+    /**
+     * OCR용 스크린샷. 내 오버레이·컨트롤을 잠깐 숨기고 원래 화면만 찍습니다(API 30+).
+     *
+     * 숨김 → 대기 → 캡처 → 되돌리기를 하나의 finally 로 묶어, 도중에 취소되거나 예외가 나도
+     * 숨긴 창이 그대로 남지 않게 합니다(v3.0.0 에서 컨트롤이 사라져 멈춘 것처럼 보이던 버그).
+     */
+    private suspend fun captureScreen(): CaptureOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return CaptureOutcome(null, 0)
+        // 종료 중이거나 플로팅이 꺼졌으면 화면을 가리지 않습니다.
+        if (shuttingDown || !floatingVisible) return CaptureOutcome(null, 0)
 
         val control = controlView
         val overlay = overlayView
         val controlVisibility = control?.visibility
         val overlayVisibility = overlay?.visibility
-        control?.visibility = View.INVISIBLE
-        overlay?.visibility = View.INVISIBLE
-        delay(HIDE_BEFORE_CAPTURE_MS)
-        return try {
-            withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { takeScreenshotBitmap() }
-        } catch (e: Exception) {
-            Log.e(TAG, "스크린샷 실패", e)
-            null
+        captureInFlight = true
+        try {
+            control?.visibility = View.INVISIBLE
+            overlay?.visibility = View.INVISIBLE
+            delay(HIDE_BEFORE_CAPTURE_MS)
+            return withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { takeScreenshotBitmap() }
+                ?: CaptureOutcome(null, SCREENSHOT_TIMEOUT)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.e(TAG, "스크린샷 준비 실패", t)
+            return CaptureOutcome(null, 0)
         } finally {
-            if (control != null) control.visibility = controlVisibility ?: View.VISIBLE
-            if (overlay != null) overlay.visibility = overlayVisibility ?: View.VISIBLE
+            captureInFlight = false
+            runCatching { if (control != null) control.visibility = controlVisibility ?: View.VISIBLE }
+            runCatching { if (overlay != null) overlay.visibility = overlayVisibility ?: View.VISIBLE }
         }
     }
 
+    /**
+     * 스크린샷을 ARGB_8888 비트맵으로 받아옵니다.
+     *
+     * 받은 비트맵의 주인을 한 곳에서 정합니다. 소비자에게 전달되면 소비자가 회수하고,
+     * 그 전에 요청이 취소·타임아웃되면 여기서 바로 회수합니다. v3.0.0 은 이 경로가 없어
+     * 취소된 캡처마다 화면 전체 비트맵(태블릿 약 25.6MB)을 잰 채로 두었습니다.
+     */
     @RequiresApi(Build.VERSION_CODES.R)
-    private suspend fun takeScreenshotBitmap(): Bitmap? = suspendCancellableCoroutine { cont ->
+    private suspend fun takeScreenshotBitmap(): CaptureOutcome = suspendCancellableCoroutine { cont ->
+        val holder = AtomicReference<Bitmap?>(null)
+        cont.invokeOnCancellation { holder.getAndSet(null)?.let { runCatching { it.recycle() } } }
+
         val callback = object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
                 val buffer = screenshot.hardwareBuffer
-                val bitmap = try {
-                    Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                        ?.copy(Bitmap.Config.ARGB_8888, false)
-                } catch (e: Exception) {
-                    Log.e(TAG, "스크린샷 변환 실패", e)
-                    null
+                var bitmap: Bitmap? = null
+                try {
+                    val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                    bitmap = try {
+                        wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                    } finally {
+                        runCatching { wrapped?.recycle() }
+                    }
+                } catch (t: Throwable) {
+                    // OutOfMemoryError 까지 여기서 막습니다. 콜백에서 빠져나가면 프로세스가 죽습니다.
+                    Log.e(TAG, "스크린샷 비트맵 변환 실패", t)
+                    bitmap = null
                 } finally {
                     runCatching { buffer.close() }
                 }
-                if (cont.isActive) cont.resume(bitmap)
+
+                val shot = bitmap
+                if (shot == null) {
+                    if (cont.isActive) cont.resume(CaptureOutcome(null, 0))
+                    return
+                }
+                holder.set(shot)
+                if (cont.isActive) {
+                    cont.resume(CaptureOutcome(shot, 0))
+                } else {
+                    holder.getAndSet(null)?.let { runCatching { it.recycle() } }
+                }
             }
 
             override fun onFailure(errorCode: Int) {
                 Log.w(TAG, "takeScreenshot 실패: $errorCode")
-                if (cont.isActive) cont.resume(null)
+                if (cont.isActive) cont.resume(CaptureOutcome(null, errorCode))
             }
         }
-        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
+
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
+        } catch (t: Throwable) {
+            Log.e(TAG, "takeScreenshot 호출 실패", t)
+            if (cont.isActive) cont.resume(CaptureOutcome(null, 0))
+        }
     }
 
     private fun setControlBusy(value: Boolean) {

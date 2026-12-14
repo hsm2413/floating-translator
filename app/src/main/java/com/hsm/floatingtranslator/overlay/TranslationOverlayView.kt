@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.util.AttributeSet
+import android.util.Log
 import android.view.View
 import kotlin.math.max
 import kotlin.math.min
@@ -29,6 +30,10 @@ class TranslationOverlayView @JvmOverloads constructor(
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
+    private companion object {
+        const val TAG = "TranslationOverlay"
+    }
+
     /** 번역할 블록 하나. [translated] 가 채워지면 화면에 그려집니다. */
     class Item(val original: String, val bounds: Rect) {
         var translated: String? = null
@@ -46,7 +51,11 @@ class TranslationOverlayView @JvmOverloads constructor(
 
     private val items = ArrayList<Item>()
 
-    /** 번역 작업 세대. 새 화면을 읽을 때마다 올려, 늦게 도착한 예전 번역을 무시합니다. */
+    /**
+     * 번역 작업 세대. 새 화면을 읽을 때마다 올려, 늦게 도착한 예전 번역을 무시합니다.
+     * 번역 루프가 작업 스레드에서 [isCurrent] 로 읽으므로 volatile 입니다.
+     */
+    @Volatile
     private var generation = 0
 
     private val density = resources.displayMetrics.density
@@ -84,7 +93,7 @@ class TranslationOverlayView @JvmOverloads constructor(
         generation++
         items.clear()
         items.addAll(newItems)
-        invalidate()
+        postInvalidateOnAnimation()
         return generation
     }
 
@@ -99,7 +108,9 @@ class TranslationOverlayView @JvmOverloads constructor(
         val item = items.getOrNull(index) ?: return false
         item.translated = translated
         item.layout = null
-        invalidate()
+        // 블록마다 바로 invalidate 하면 화면 전체(태블릿 3200×2000)를 블록 수만큼 다시 그립니다.
+        // 다음 프레임에 한 번만 그리도록 모읍니다(게임과 함께 쓸 때 GPU 부하를 크게 줄입니다).
+        postInvalidateOnAnimation()
         return true
     }
 
@@ -107,7 +118,7 @@ class TranslationOverlayView @JvmOverloads constructor(
         if (items.isEmpty()) return
         generation++
         items.clear()
-        invalidate()
+        postInvalidateOnAnimation()
     }
 
     fun hasTranslations(): Boolean = items.any { it.translated != null }
@@ -131,34 +142,46 @@ class TranslationOverlayView @JvmOverloads constructor(
         // 윈도우가 (0,0) 이 아닌 곳에 붙어도 화면 좌표 그대로 그리도록 보정합니다.
         canvas.translate(-location[0].toFloat(), -location[1].toFloat())
 
-        for (item in items) {
-            val translated = item.translated ?: continue
-            if (translated.isBlank()) continue
-            val rect = item.bounds
-            if (rect.width() <= 0 || rect.height() <= 0) continue
-
-            val layout = layoutFor(item, rect) ?: continue
-            if (layout.lines.isEmpty()) continue
-
-            boxRect.set(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat())
-            canvas.drawRoundRect(boxRect, boxRadius, boxRadius, backgroundPaint)
-            canvas.drawRoundRect(boxRect, boxRadius, boxRadius, borderPaint)
-
-            textPaint.textSize = layout.textSizePx
-            val metrics = textPaint.fontMetrics
-            val blockHeight = layout.lines.size * layout.lineHeightPx
-            val top = rect.top + (rect.height() - blockHeight) / 2f
-            var baseline = top + (layout.lineHeightPx - (metrics.descent - metrics.ascent)) / 2f - metrics.ascent
-
-            for (line in layout.lines) {
-                val width = textPaint.measureText(line)
-                val x = rect.left + (rect.width() - width) / 2f
-                canvas.drawText(line, x, baseline, textPaint)
-                baseline += layout.lineHeightPx
+        try {
+            for (item in items) {
+                try {
+                    drawItem(canvas, item)
+                } catch (t: Throwable) {
+                    // 한 블록의 계산 오류로 화면 전체를 그리지 못하거나 앱이 죽지 않게 합니다.
+                    // (onDraw 에서 예외가 나면 그대로 프로세스 종료입니다.)
+                    Log.w(TAG, "번역 블록을 그리지 못했습니다", t)
+                }
             }
+        } finally {
+            canvas.restore()
         }
+    }
 
-        canvas.restore()
+    private fun drawItem(canvas: Canvas, item: Item) {
+        val translated = item.translated ?: return
+        if (translated.isBlank()) return
+        val rect = item.bounds
+        if (rect.width() <= 0 || rect.height() <= 0) return
+
+        val layout = layoutFor(item, rect) ?: return
+        if (layout.lines.isEmpty()) return
+
+        boxRect.set(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat())
+        canvas.drawRoundRect(boxRect, boxRadius, boxRadius, backgroundPaint)
+        canvas.drawRoundRect(boxRect, boxRadius, boxRadius, borderPaint)
+
+        textPaint.textSize = layout.textSizePx
+        val metrics = textPaint.fontMetrics
+        val blockHeight = layout.lines.size * layout.lineHeightPx
+        val top = rect.top + (rect.height() - blockHeight) / 2f
+        var baseline = top + (layout.lineHeightPx - (metrics.descent - metrics.ascent)) / 2f - metrics.ascent
+
+        for (line in layout.lines) {
+            val width = textPaint.measureText(line)
+            val x = rect.left + (rect.width() - width) / 2f
+            canvas.drawText(line, x, baseline, textPaint)
+            baseline += layout.lineHeightPx
+        }
     }
 
     private fun layoutFor(item: Item, rect: Rect): TextLayout? {
