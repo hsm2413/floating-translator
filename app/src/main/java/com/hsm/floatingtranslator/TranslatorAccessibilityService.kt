@@ -43,10 +43,13 @@ import com.hsm.floatingtranslator.translation.TranslationEngine
 import com.hsm.floatingtranslator.translation.TranslationEngines
 import com.hsm.floatingtranslator.util.AppPrefs
 import com.hsm.floatingtranslator.util.BitmapMemory
+import com.hsm.floatingtranslator.util.DragTracker
+import com.hsm.floatingtranslator.util.FloatingControlPosition
 import com.hsm.floatingtranslator.util.ReadPacer
 import com.hsm.floatingtranslator.util.ScreenshotBudget
 import com.hsm.floatingtranslator.util.TranslatorStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,7 +68,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -122,8 +124,9 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
         private const val EDGE_MARGIN_DP = 6
 
-        /** 배치 전 예상 컨트롤 폭(첫 위치 계산용). */
+        /** 배치 전 예상 컨트롤 크기(첫 위치 계산용). 레이아웃의 214dp×56dp 와 같습니다. */
         private const val ESTIMATED_CONTROL_WIDTH_DP = 214
+        private const val ESTIMATED_CONTROL_HEIGHT_DP = 56
 
         /** 이보다 작은 사각형은 글자가 아니라 장식으로 봅니다. */
         private const val MIN_BLOCK_SIZE_DP = 7
@@ -143,7 +146,22 @@ class TranslatorAccessibilityService : AccessibilityService() {
     private lateinit var translationEngine: TranslationEngine
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /**
+     * `launch` 안에서 예외가 나면 기본 처리기가 **프로세스를 종료**시킵니다(v3.0.1 까지의
+     * "버튼 누르면 앱이 꺼짐" 경로 중 하나). 여기서는 로그만 남기고 서비스를 유지합니다.
+     */
+    private val coroutineErrors = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "코루틴에서 처리하지 못한 오류(서비스는 유지)", throwable)
+    }
+
+    /** 메인 스레드 코루틴. 위 핸들러를 붙여 예외 하나로 접근성 서비스(=앱 프로세스)가 죽지 않게 합니다. */
+    private var serviceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + coroutineErrors
+    )
+
+    /** 자리 맞추기(스냅) 애니메이션. 새 드래그나 컨트롤 제거 때 멈춥니다. */
+    private var snapAnimator: ValueAnimator? = null
 
     private val overlayContext: Context by lazy {
         android.view.ContextThemeWrapper(this, R.style.Theme_FloatingTranslator_Overlay)
@@ -210,27 +228,39 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instanceRef = this
-        // 서비스를 껐다 켠 뒤 다시 연결될 수 있으므로 종료 상태를 되돌립니다.
-        shuttingDown = false
-        captureInFlight = false
-        readAfterCapture = false
-        serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        translationEngine = TranslationEngines.create(this)
+        try {
+            instanceRef = this
+            // 서비스를 껐다 켠 뒤 다시 연결될 수 있으므로 종료 상태를 되돌립니다.
+            shuttingDown = false
+            captureInFlight = false
+            readAfterCapture = false
+            serviceScope = CoroutineScope(
+                SupervisorJob() + Dispatchers.Main.immediate + coroutineErrors
+            )
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            translationEngine = TranslationEngines.create(this)
 
-        realtimeEnabled = AppPrefs.isRealtimeEnabled(this)
-        floatingVisible = AppPrefs.isFloatingVisible(this)
-        publishStatus()
+            realtimeEnabled = AppPrefs.isRealtimeEnabled(this)
+            floatingVisible = AppPrefs.isFloatingVisible(this)
+            publishStatus()
 
-        if (floatingVisible) {
-            if (!ensureControl()) {
-                floatingVisible = false
-                AppPrefs.setFloatingVisible(this, false)
-                publishStatus()
-            } else if (realtimeEnabled) {
-                scheduleRealtimeRead(immediate = true)
+            if (floatingVisible) {
+                if (!ensureControl()) {
+                    floatingVisible = false
+                    AppPrefs.setFloatingVisible(this, false)
+                    publishStatus()
+                } else if (realtimeEnabled) {
+                    scheduleRealtimeRead(immediate = true)
+                }
             }
+        } catch (t: Throwable) {
+            // 여기서 예외가 빠져나가면 서비스가 연결되지 않고, 삼성 접근성 설정에는
+            // "앱이 제대로 작동하고 있지 않습니다"가 남습니다. 앱이 죽는 것보다는
+            // 플로팅만 내려놓고 서비스를 유지합니다.
+            Log.e(TAG, "서비스 연결 초기화 실패", t)
+            floatingVisible = false
+            realtimeEnabled = false
+            runCatching { publishStatus() }
         }
     }
 
@@ -270,8 +300,10 @@ class TranslatorAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        realtimeJob?.cancel()
-        translateJob?.cancel()
+        guard("읽기 중단") {
+            realtimeJob?.cancel()
+            translateJob?.cancel()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -304,20 +336,27 @@ class TranslatorAccessibilityService : AccessibilityService() {
     }
 
     private fun teardown() {
-        realtimeJob?.cancel()
-        translateJob?.cancel()
-        serviceScope.cancel()
-        removeOverlay()
-        removeControl()
-        recognizer?.close()
-        recognizer = null
-        recognizerScript = null
-        if (::translationEngine.isInitialized) translationEngine.close()
+        // 정리 단계는 하나가 실패해도 나머지를 계속합니다(창이 남는 것이 가장 나쁩니다).
+        guard("읽기 취소") {
+            realtimeJob?.cancel()
+            translateJob?.cancel()
+        }
+        runCatching { serviceScope.cancel() }
+        runCatching { removeOverlay() }
+        runCatching { removeControl() }
+        runCatching {
+            recognizer?.close()
+            recognizer = null
+            recognizerScript = null
+        }
+        runCatching { if (::translationEngine.isInitialized) translationEngine.close() }
         synchronized(translationCache) { translationCache.clear() }
         if (instanceRef === this) instanceRef = null
         floatingVisible = false
         realtimeEnabled = false
-        TranslatorStatus.update(connected = false, floating = false, realtime = false)
+        runCatching {
+            TranslatorStatus.update(connected = false, floating = false, realtime = false)
+        }
     }
 
     // ------------------------------------------------------------------ public controls
@@ -325,16 +364,20 @@ class TranslatorAccessibilityService : AccessibilityService() {
     /** 설정 화면에서 호출. 아무 스레드에서나 안전합니다. */
     fun showFloatingFromApp() {
         mainHandler.post {
-            if (shuttingDown) return@post
-            showFloatingControl()
+            guard("플로팅 켜기") {
+                if (shuttingDown) return@guard
+                showFloatingControl()
+            }
         }
     }
 
     /** 설정 화면에서 호출. 아무 스레드에서나 안전합니다. */
     fun hideFloatingFromApp() {
         mainHandler.post {
-            if (shuttingDown) return@post
-            hideFloatingControl(showToast = false)
+            guard("플로팅 끄기") {
+                if (shuttingDown) return@guard
+                hideFloatingControl(showToast = false)
+            }
         }
     }
 
@@ -415,26 +458,35 @@ class TranslatorAccessibilityService : AccessibilityService() {
             controlView = view
             controlParams = params
 
-            view.findViewById<View>(R.id.btnTranslate).apply {
-                attachDrag(this, params) { requestManualTranslation() }
+            // 탭하면 번역, 끌면 **컨트롤 바 전체**가 옮겨집니다.
+            // 옮길 대상(root)과 경계 계산에 쓰는 뷰가 같은지가 핵심입니다(v3.0.1 버그).
+            attachDrag(
+                handle = view.findViewById(R.id.btnTranslate),
+                root = view,
+                params = params
+            ) { requestManualTranslation() }
+
+            view.findViewById<View>(R.id.btnRealtime).setOnClickListener {
+                guard("실시간 전환") { toggleRealtime() }
             }
-            view.findViewById<View>(R.id.btnRealtime).setOnClickListener { toggleRealtime() }
             view.findViewById<View>(R.id.btnClearTranslations).setOnClickListener {
-                clearTranslationsByUser()
+                guard("번역문 지우기") { clearTranslationsByUser() }
             }
             view.findViewById<View>(R.id.btnCloseControl).setOnClickListener {
-                hideFloatingControl(showToast = true)
+                guard("플로팅 끄기") { hideFloatingControl(showToast = true) }
             }
 
             updateRealtimeChip()
             view.post {
-                if (controlDragged) return@post
-                val width = view.width.takeIf { it > 0 } ?: return@post
-                val safe = safeArea()
-                val edge = dp(EDGE_MARGIN_DP)
-                params.x = (safe.right - width - edge).coerceAtLeast(safe.left + edge)
-                clampToScreen(params, view)
-                safeUpdateViewLayout(view, params)
+                guard("첫 위치 정리") {
+                    if (controlDragged) return@guard
+                    val width = controlWidthPx(view)
+                    val safe = safeArea().toBounds()
+                    val edge = dp(EDGE_MARGIN_DP)
+                    params.x = (safe.right - width - edge).coerceAtLeast(safe.left + edge)
+                    clampToScreen(params, view)
+                    safeUpdateViewLayout(view, params)
+                }
             }
             true
         } catch (t: Throwable) {
@@ -445,6 +497,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
     }
 
     private fun removeControl() {
+        snapAnimator?.cancel()
+        snapAnimator = null
         val view = controlView ?: return
         controlView = null
         controlParams = null
@@ -460,106 +514,151 @@ class TranslatorAccessibilityService : AccessibilityService() {
         )
     }
 
-    /** 번역 동그라미를 끌면 컨트롤이 함께 움직이고, 탭하면 바로 번역합니다. */
-    private fun attachDrag(view: View, params: WindowManager.LayoutParams, onTap: () -> Unit) {
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+    /**
+     * 번역 동그라미를 탭하면 [onTap] 을, 끌면 컨트롤 바를 옮깁니다.
+     *
+     * v3.0.1 은 옮길 때 `clampToScreen`·`snapToEdge`·`updateViewLayout` 에 컨트롤 바 전체
+     * ([root])가 아니라 48dp 짜리 자식 버튼([handle])을 넘겼습니다. 그래서 창은 거의 따라오지
+     * 않고 params 만 작은 버튼 크기로 잘려, 화면 밖으로 밀리거나 손을 떼면 엉뚱한 곳에 붙었습니다.
+     * 이제 위치 계산·창 갱신은 언제나 [root] 하나를 기준으로 합니다.
+     *
+     * 터치 처리 안에서 나는 예외가 메인 스레드로 새어 나가면 프로세스가 종료되므로
+     * 모든 분기를 try/catch 로 감쌉니다.
+     */
+    private fun attachDrag(
+        handle: View,
+        root: View,
+        params: WindowManager.LayoutParams,
+        onTap: () -> Unit
+    ) {
+        val tracker = DragTracker(ViewConfiguration.get(this).scaledTouchSlop.toFloat())
+        val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
         var startX = 0
         var startY = 0
-        var downRawX = 0f
-        var downRawY = 0f
-        var downTime = 0L
-        var dragging = false
 
-        view.setOnClickListener { onTap() }
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = params.x
-                    startY = params.y
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    downTime = SystemClock.uptimeMillis()
-                    dragging = false
-                    v.isPressed = true
-                    true
-                }
+        handle.setOnClickListener { guard("번역 실행") { onTap() } }
+        handle.setOnTouchListener { v, event ->
+            try {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        snapAnimator?.cancel()
+                        startX = params.x
+                        startY = params.y
+                        tracker.onDown(event.rawX, event.rawY, SystemClock.uptimeMillis())
+                        v.isPressed = true
+                    }
 
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
-                        dragging = true
-                        controlDragged = true
+                    MotionEvent.ACTION_MOVE -> {
+                        if (tracker.onMove(event.rawX, event.rawY)) {
+                            if (!controlDragged) {
+                                controlDragged = true
+                                v.isPressed = false
+                            }
+                            val moved = FloatingControlPosition.dragTo(
+                                start = FloatingControlPosition.Position(startX, startY),
+                                dxPx = tracker.dxPx,
+                                dyPx = tracker.dyPx,
+                                bounds = safeArea().toBounds(),
+                                widthPx = controlWidthPx(root),
+                                heightPx = controlHeightPx(root),
+                                marginPx = dp(EDGE_MARGIN_DP)
+                            )
+                            params.x = moved.x
+                            params.y = moved.y
+                            safeUpdateViewLayout(root, params)
+                        }
+                    }
+
+                    MotionEvent.ACTION_UP -> {
                         v.isPressed = false
+                        val gesture = tracker.onUp(
+                            event.rawX,
+                            event.rawY,
+                            SystemClock.uptimeMillis(),
+                            longPressTimeout
+                        )
+                        if (gesture == DragTracker.Gesture.DRAG) {
+                            snapToEdge(params, root)
+                        } else if (gesture == DragTracker.Gesture.TAP) {
+                            v.performClick()
+                        }
                     }
-                    if (dragging) {
-                        params.x = (startX + dx).toInt()
-                        params.y = (startY + dy).toInt()
-                        clampToScreen(params, v)
-                        safeUpdateViewLayout(v, params)
+
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        if (tracker.isDragging) snapToEdge(params, root)
+                        tracker.reset()
                     }
-                    true
                 }
-
-                MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    val moved = abs(dx) > touchSlop || abs(dy) > touchSlop
-                    if (dragging || moved) {
-                        snapToEdge(params, v)
-                    } else if (SystemClock.uptimeMillis() - downTime <
-                        ViewConfiguration.getLongPressTimeout()
-                    ) {
-                        v.performClick()
-                    }
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    if (dragging) snapToEdge(params, v)
-                    true
-                }
-
-                else -> false
+            } catch (t: Throwable) {
+                // 끌기 도중 예외가 나도 프로세스를 살리고, 상태만 되돌립니다.
+                Log.e(TAG, "플로팅 컨트롤 드래그 실패", t)
+                tracker.reset()
+                v.isPressed = false
+                runCatching { clampToScreen(params, root) }
+                runCatching { safeUpdateViewLayout(root, params) }
             }
+            true
         }
     }
 
+    /** 컨트롤 바 전체의 폭(px). 배치 전에는 예상값을 씁니다. */
+    private fun controlWidthPx(root: View): Int =
+        root.width.takeIf { it > 0 }
+            ?: root.measuredWidth.takeIf { it > 0 }
+            ?: dp(ESTIMATED_CONTROL_WIDTH_DP)
+
+    /** 컨트롤 바 전체의 높이(px). 배치 전에는 예상값을 씁니다. */
+    private fun controlHeightPx(root: View): Int =
+        root.height.takeIf { it > 0 }
+            ?: root.measuredHeight.takeIf { it > 0 }
+            ?: dp(ESTIMATED_CONTROL_HEIGHT_DP)
+
+    private fun Rect.toBounds(): FloatingControlPosition.Bounds =
+        FloatingControlPosition.Bounds(left, top, right, bottom)
+
     /** 상태바·내비게이션바·컷아웃을 피해 컨트롤이 화면 안쪽에 머물도록 보정합니다. */
     private fun clampToScreen(params: WindowManager.LayoutParams, view: View) {
-        val area = safeArea()
-        val margin = dp(EDGE_MARGIN_DP)
-        val width = view.width.takeIf { it > 0 } ?: 0
-        val height = view.height.takeIf { it > 0 } ?: 0
-        val minX = area.left + margin
-        val maxX = (area.right - width - margin).coerceAtLeast(minX)
-        val minY = area.top + margin
-        val maxY = (area.bottom - height - margin).coerceAtLeast(minY)
-        params.x = params.x.coerceIn(minX, maxX)
-        params.y = params.y.coerceIn(minY, maxY)
+        val clamped = FloatingControlPosition.clamp(
+            position = FloatingControlPosition.Position(params.x, params.y),
+            bounds = safeArea().toBounds(),
+            widthPx = controlWidthPx(view),
+            heightPx = controlHeightPx(view),
+            marginPx = dp(EDGE_MARGIN_DP)
+        )
+        params.x = clamped.x
+        params.y = clamped.y
     }
 
+    /** 손을 떼었을 때 가까운 쪽 가장자리로 부드럽게 붙입니다. */
     private fun snapToEdge(params: WindowManager.LayoutParams, view: View) {
-        val area = safeArea()
+        val bounds = safeArea().toBounds()
         val margin = dp(EDGE_MARGIN_DP)
-        val width = view.width.takeIf { it > 0 } ?: dp(ESTIMATED_CONTROL_WIDTH_DP)
-        val height = view.height.takeIf { it > 0 } ?: 0
-        val leftTarget = area.left + margin
-        val rightTarget = (area.right - width - margin).coerceAtLeast(leftTarget)
-        val targetX = if (params.x + width / 2 < area.centerX()) leftTarget else rightTarget
-        params.y = params.y.coerceIn(
-            area.top + margin,
-            (area.bottom - height - margin).coerceAtLeast(area.top + margin)
-        )
-        ValueAnimator.ofInt(params.x, targetX).apply {
-            duration = 180L
-            addUpdateListener { animator ->
-                params.x = animator.animatedValue as Int
+        val width = controlWidthPx(view)
+        val height = controlHeightPx(view)
+        params.y = FloatingControlPosition.clampY(params.y, bounds, height, margin)
+        val targetX = FloatingControlPosition.snapX(params.x, bounds, width, margin)
+        if (targetX == params.x) {
+            safeUpdateViewLayout(view, params)
+            return
+        }
+        snapAnimator?.cancel()
+        val animator = ValueAnimator.ofInt(params.x, targetX)
+        snapAnimator = animator
+        animator.duration = 180L
+        animator.addUpdateListener { running ->
+            // 애니메이터 콜백에서 난 예외도 메인 스레드로 나가면 프로세스가 종료됩니다.
+            guard("자리 맞추기") {
+                params.x = (running.animatedValue as? Int) ?: params.x
                 safeUpdateViewLayout(view, params)
             }
-            start()
+        }
+        try {
+            animator.start()
+        } catch (t: Throwable) {
+            Log.e(TAG, "자리 맞추기 애니메이션을 시작하지 못했습니다", t)
+            params.x = targetX
+            safeUpdateViewLayout(view, params)
         }
     }
 
@@ -662,33 +761,48 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
         realtimeJob?.cancel()
         realtimeJob = serviceScope.launch {
-            if (!immediate) {
-                val startedAt = SystemClock.elapsedRealtime()
-                while (true) {
-                    val nowMs = SystemClock.elapsedRealtime()
-                    val quiet = nowMs - pacer.lastEventAtMs
-                    val deferred = nowMs - startedAt
-                    if (quiet >= REALTIME_DEBOUNCE_MS || deferred >= REALTIME_MAX_DEFER_MS) break
-                    delay((REALTIME_DEBOUNCE_MS - quiet).coerceIn(60L, 200L))
+            try {
+                if (!immediate) {
+                    val startedAt = SystemClock.elapsedRealtime()
+                    while (true) {
+                        val nowMs = SystemClock.elapsedRealtime()
+                        val quiet = nowMs - pacer.lastEventAtMs
+                        val deferred = nowMs - startedAt
+                        if (quiet >= REALTIME_DEBOUNCE_MS || deferred >= REALTIME_MAX_DEFER_MS) break
+                        delay((REALTIME_DEBOUNCE_MS - quiet).coerceIn(60L, 200L))
+                    }
                 }
+                val wait = pacer.remainingIntervalMs(SystemClock.elapsedRealtime())
+                if (wait > 0) delay(wait)
+                if (shuttingDown || !floatingVisible || !realtimeEnabled) return@launch
+                readAndTranslate(manual = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "실시간 읽기 실패", t)
             }
-            val wait = pacer.remainingIntervalMs(SystemClock.elapsedRealtime())
-            if (wait > 0) delay(wait)
-            if (shuttingDown || !floatingVisible || !realtimeEnabled) return@launch
-            readAndTranslate(manual = false)
         }
     }
 
     private fun requestManualTranslation() {
-        if (shuttingDown) return
-        if (!floatingVisible) {
-            showFloatingControl()
-            return
-        }
-        realtimeJob?.cancel()
-        translateJob?.cancel()
-        translateJob = serviceScope.launch {
-            readAndTranslate(manual = true)
+        guard("수동 번역 요청") {
+            if (shuttingDown) return@guard
+            if (!floatingVisible) {
+                showFloatingControl()
+                return@guard
+            }
+            // 이미 번역 중이면 탭 연타로 작업이 쌓이지 않게 돌려보냅니다(동그라미가 도는 중).
+            if (translateJob?.isActive == true) return@guard
+            realtimeJob?.cancel()
+            translateJob = serviceScope.launch {
+                try {
+                    readAndTranslate(manual = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.e(TAG, "수동 번역 작업 실패", t)
+                }
+            }
         }
     }
 
@@ -701,15 +815,24 @@ class TranslatorAccessibilityService : AccessibilityService() {
             if (shuttingDown) return
             val startedAt = SystemClock.elapsedRealtime()
             pacer.onReadStart(startedAt)
-            setControlBusy(true)
             var usedOcr = false
             try {
+                setControlBusy(true)
+
                 val screen = screenSize()
                 val safe = safeArea()
                 val screenRect = Rect(0, 0, screen.x, screen.y)
                 val minBlockSize = dp(MIN_BLOCK_SIZE_DP)
 
                 val root = runCatching { rootInActiveWindow }.getOrNull()
+
+                // 지금 맨 앞의 창이 내 앱(설정 화면)이면 번역할 것이 없습니다.
+                // 그대로 두면 내 앱 화면을 스크린샷으로 찍어 OCR·모델 다운로드를 돌리게 됩니다.
+                if (root != null && runCatching { root.packageName?.toString() }.getOrNull() == packageName) {
+                    if (manual) toast(getString(R.string.manual_on_own_screen))
+                    return
+                }
+
                 var nodeBlocks = if (root == null) {
                     emptyList()
                 } else {
@@ -779,11 +902,11 @@ class TranslatorAccessibilityService : AccessibilityService() {
                 if (t is OutOfMemoryError) recoverFromOutOfMemory()
                 if (manual) toast(getString(R.string.ocr_failed))
             } finally {
-                setControlBusy(false)
+                guard("진행 표시 정리") { setControlBusy(false) }
                 pacer.onReadFinished(SystemClock.elapsedRealtime() - startedAt, usedOcr)
                 if (readAfterCapture) {
                     readAfterCapture = false
-                    mainHandler.post { scheduleRealtimeRead() }
+                    mainHandler.post { guard("이어 읽기") { scheduleRealtimeRead() } }
                 }
             }
         }
@@ -1162,7 +1285,21 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     private fun toast(message: String) {
         mainHandler.post {
-            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            guard("안내 문구") {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * 화면 조작·콜백에서 예외가 새어 나가 프로세스가 종료되는 것을 막는 공통 감싸개.
+     * (이 함수가 아니라면 예외가 메인 스레드로 올라가 앱이 통째로 꺼집니다.)
+     */
+    private inline fun guard(what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            Log.e(TAG, "$what 중 오류(서비스는 유지)", t)
         }
     }
 }

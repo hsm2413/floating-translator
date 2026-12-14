@@ -54,6 +54,9 @@
     <string name="permission_needed_overlay">먼저 ‘다른 앱 위에 표시’ 권한을 허용해 주세요.</string>
 
     <string name="ocr_failed">화면의 글자를 읽는 중 문제가 생겼어요.</string>
+    <string name="manual_on_own_screen">설정 화면에서는 번역하지 않아요. 번역할 앱 화면에서 눌러 주세요.</string>
+    <string name="last_crash_notice">최근 오류: %1$s</string>
+    <string name="last_crash_dismiss">지우기</string>
     <string name="translate_failed">번역하지 못했어요. 네트워크와 번역 모델 상태를 확인해 주세요.</string>
     <string name="no_text_found">번역할 외국어 글자를 찾지 못했어요.</string>
     <string name="model_preparing">번역 모델을 준비하는 중이에요. 첫 번역은 조금 걸릴 수 있어요.</string>

@@ -81,7 +81,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - **실시간 칩** — `실시간 켜짐`(초록)이면 화면이 바뀔 때마다 자동으로 번역합니다. 눌러서 `실시간 꺼짐`으로 바꾸면 동그라미를 탭할 때만 번역합니다.
 - **눈 아이콘(번역문 지우기)** — 화면에 덮인 번역문만 지웁니다. 플로팅 컨트롤과 실시간 상태는 그대로이고, **같은 화면에서는 내용이 바뀔 때까지 다시 그리지 않습니다**. 원문을 다시 보고 싶을 때 누르세요.
 - **× (컨트롤 오른쪽)** — 플로팅 컨트롤·번역문·실시간 번역을 모두 끕니다. 다시 띄우려면 앱에서 **번역 버튼 띄우기**.
-- **위치 이동** — 동그라미를 끌면 컨트롤이 함께 움직이고, 손을 떼면 가까운 가장자리에 붙습니다.
+- **위치 이동** — 번역 동그라미를 **끌면 컨트롤 바 전체**가 손가락을 따라 움직이고, 손을 떼면 가까운 가장자리에 붙습니다(짧게 누르면 그대로 번역).
 - **스크롤·화면 전환** — 떠 있던 번역문이 즉시 지워지고, 움직임이 멈춘 뒤 새 화면을 다시 번역합니다(잔상이 남지 않음).
 - 번역문은 터치를 통과하므로, 번역이 떠 있는 상태에서도 링크·버튼·스크롤을 그대로 쓸 수 있습니다.
 
@@ -167,6 +167,8 @@ interface TranslationEngine : AutoCloseable {
 | 화면이 아주 잠깐 가려짐 | 수동 번역 시 내 오버레이를 숨기고 찍는 정상 동작(약 0.16초) |
 | 보안 화면(은행·DRM 영상)에서 안 됨 | `FLAG_SECURE` 창은 스크린샷이 막히고, 접근성 노드에도 글자가 없을 수 있습니다 |
 | **게임과 함께 쓰면 앱이 자주 꺼짐 / 컨트롤이 사라짐** | v3.0.1에서 고쳤습니다(캡처 취소 시 오버레이가 숨은 채로 남고 비트맵이 회수되지 않던 문제 + 화면 전체 비트맵 OOM). 업데이트 후에도 게임이 무거우면 실시간 대신 동그라미 탭으로 쓰거나, 설정 ▸ 앱 ▸ 플로팅 번역 ▸ 배터리에서 ‘제한 없음’으로 두세요 |
+| **동그라미를 눌렀더니 앱이 꺼짐 / 접근성 설정에 ‘앱이 제대로 작동하고 있지 않습니다’** | v3.0.2에서 고쳤습니다(끌기 위치 계산이 컨트롤 바가 아니라 48dp 버튼을 기준으로 돌던 버그 + 탭·끌기·애니메이션에서 예외가 새어 나가 프로세스가 죽던 경로). 그래도 또 꺼지면 앱을 열었을 때 뜨는 **‘최근 오류: …’** 문구를 캡처해 보내 주세요 — 원인이 된 예외 이름과 위치가 들어 있습니다 |
+| **끌어도 컨트롤이 따라오지 않음 / 화면 밖으로 밀림** | v3.0.2에서 고쳤습니다. 손가락 이동량은 화면 좌표로 계산하고, 컨트롤 바 전체 크기를 기준으로 화면 안에 가둡니다 |
 
 로그: Logcat 에서 `TranslatorAccessibility`, `ScreenTextReader` 태그를 필터로 잡으면 됩니다.
 
@@ -193,20 +195,21 @@ floating-translator/
 │     ├─ AndroidManifest.xml
 │     ├─ java/com/hsm/floatingtranslator/
 │     │  ├─ MainActivity.kt
+│     │  ├─ App.kt (마지막 오류 기록)
 │     │  ├─ TranslatorAccessibilityService.kt
 │     │  ├─ access/ScreenTextReader.kt, ScreenBlock.kt, ScreenTextFilter.kt
 │     │  ├─ language/Languages.kt
 │     │  ├─ ocr/TextRecognizerFactory.kt
 │     │  ├─ overlay/TranslationOverlayView.kt
 │     │  ├─ translation/TranslationEngine.kt, MlKitTranslationEngine.kt, TranslationEngines.kt
-│     │  └─ util/AppPrefs.kt, TranslatorStatus.kt, ReadPacer.kt, ScreenshotBudget.kt, BitmapMemory.kt
+│     │  └─ util/AppPrefs.kt, TranslatorStatus.kt, ReadPacer.kt, ScreenshotBudget.kt, BitmapMemory.kt, FloatingControlPosition.kt, DragTracker.kt
 │     └─ res/
 │        ├─ xml/accessibility_service_config.xml
 │        ├─ layout/activity_main.xml, overlay_floating_control.xml, item_dropdown.xml
 │        ├─ drawable/ (버튼·칩·컨트롤·아이콘 벡터/도형)
 │        ├─ values/ (strings, colors, themes, styles), values-night/
 │        └─ mipmap-anydpi-v26/ (어댑티브 런처 아이콘)
-├─ app/src/test/java/com/hsm/floatingtranslator/ (JVM 단위 테스트: 필터·간격·메모리 규칙)
+├─ app/src/test/java/com/hsm/floatingtranslator/ (JVM 단위 테스트: 필터·간격·메모리 규칙·드래그/위치 계산)
 └─ README.md
 ```
 
@@ -231,6 +234,15 @@ floating-translator/
 ---
 
 ## 12. 변경 이력
+
+### v3.0.2 (versionCode 6) — 컨트롤 끌기 위치 버그 · 탭 시 프로세스 종료 경로 수정
+- **끌기 위치 계산 버그 수정(확정)**: 끌 때 `clampToScreen`·`snapToEdge`·`updateViewLayout` 에 컨트롤 바 전체가 아니라 **48dp 짜리 `文A` 자식 버튼**을 넘겼습니다. 그래서 `WindowManager` 갱신 대상이 창의 루트가 아니었고, 경계 계산도 작은 버튼 크기로 이뤄져 화면 밖으로 밀리거나 손을 뗄 때 엉뚱한 곳에 붙었습니다. 이제 위치 계산·창 갱신은 언제나 컨트롤 바(`controlRoot`) 하나를 기준으로 합니다.
+- **끌기 계산을 순수 로직으로 분리**: `FloatingControlPosition`(경계 보정·가장자리 스냅·이동) 과 `DragTracker`(탭과 끌기 구분) 를 안드로이드 API 없이 만들고 단위 테스트 23개를 추가했습니다. 배치 전(폭 0)이나 컨트롤이 화면보다 넓은 경우도 값이 망가지지 않습니다.
+- **탭·끌기 중 프로세스 종료 경로 차단**: 터치 리스너, 버튼 클릭 리스너, 스냅 애니메이터 콜백, `Handler.post` 작업, `onServiceConnected`·`teardown`, 수동·실시간 읽기 코루틴에서 예외를 모두 잡습니다(예전에는 하나만 새어 나가도 접근성 서비스 프로세스가 종료되어 앱 전체가 꺼졌습니다). 코루틴에는 `CoroutineExceptionHandler` 를 붙였습니다.
+- **탭 연타·중복 작업 억제**: 번역이 도는 중에 동그라미를 다시 눌러도 작업이 쌓이지 않고, 스냅 애니메이션은 새 드래그나 컨트롤 제거 때 멈춥니다.
+- **내 앱 화면에서는 번역/스크린샷 생략**: 지금 맨 앞 창이 이 앱의 설정 화면이면 OCR·모델 다운로드를 돌리지 않고 “설정 화면에서는 번역하지 않아요”라고 알려 줍니다(설정 화면을 찍어 OCR하던 낭비와 위험 제거).
+- **마지막 오류 기록**: 처리되지 않은 예외가 나면 예외 이름·메시지·상위 스택을 저장해, 다음에 앱을 열 때 “최근 오류: …”로 한 번 보여 줍니다. 기기에서 로그를 볼 수 없어도 원인을 전달할 수 있습니다.
+- **검증**: 단위 테스트 57개 통과, `lintDebug` 0 errors / 14 warnings(직전과 동일), `assembleDebug -Parm64Only=true` 성공, 16KB `zipalign` 통과, 서명 인증서 SHA-256 `1e1213a2…fad1fe`(v3.0.0·v3.0.1과 동일 → 덮어 설치 가능).
 
 ### v3.0.1 (versionCode 5) — 게임·고해상도 화면에서 튕기던 문제 수정
 - **스크린샷 비트맵 누수 수정**: 캡처 도중 화면 이벤트로 작업이 취소되면 `takeScreenshot` 콜백이 만든 화면 전체 비트맵을 아무도 회수하지 않았습니다(갤럭시 S22+ 약 10MB, 샤오신패드 프로 13 약 25.6MB). 게임처럼 이벤트가 끊임없는 화면에서는 거의 매번 발생해 메모리가 쌓였습니다. 이제 받은 비트맵의 주인을 한 곳에서 정해, 소비자에게 넘기거나 취소·타임아웃 시 그 자리에서 `recycle()` 합니다.

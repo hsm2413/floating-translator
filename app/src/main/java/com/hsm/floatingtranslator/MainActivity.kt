@@ -53,25 +53,64 @@ class MainActivity : AppCompatActivity() {
         translationEngine = TranslationEngines.create(this)
 
         setupLanguageDropdown()
-        binding.btnOverlayPermission.setOnClickListener { openOverlaySettings() }
-        binding.btnAccessibilitySettings.setOnClickListener { openAccessibilitySettings() }
-        binding.btnDownloadModel.setOnClickListener { downloadModel() }
-        binding.btnToggleService.setOnClickListener { onToggleServiceClicked() }
+        binding.btnOverlayPermission.setOnClickListener {
+            guard("오버레이 설정 열기") { openOverlaySettings() }
+        }
+        binding.btnAccessibilitySettings.setOnClickListener {
+            guard("접근성 설정 열기") { openAccessibilitySettings() }
+        }
+        binding.btnDownloadModel.setOnClickListener {
+            guard("모델 다운로드") { downloadModel() }
+        }
+        binding.btnToggleService.setOnClickListener {
+            guard("번역 컨트롤 전환") { onToggleServiceClicked() }
+        }
 
         observeServiceState()
+        showLastCrashIfAny()
+    }
+
+    /**
+     * 지난번에 앱이 꺼졌다면 원인 한 줄을 보여 줍니다. 사용자가 이 화면을 캐처해 보내면
+     * 다음 수정에 바로 쓸 수 있습니다. 같은 오류로 두 번 이상 방해하지 않습니다.
+     */
+    private fun showLastCrashIfAny() {
+        guard("오류 기록 표시") {
+            val last = CrashRecorder.pending(this) ?: return@guard
+            CrashRecorder.markShown(this)
+            val snackbar = Snackbar.make(
+                binding.root,
+                getString(R.string.last_crash_notice, last),
+                Snackbar.LENGTH_INDEFINITE
+            )
+            snackbar.setAction(R.string.last_crash_dismiss) {
+                CrashRecorder.clear(this)
+                snackbar.dismiss()
+            }
+            snackbar.show()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        updatePermissionRows()
-        refreshModelStatus()
-        renderServiceState(TranslatorStatus.state.value)
+        guard("권한 상태 갱신") { updatePermissionRows() }
+        guard("모델 상태 갱신") { refreshModelStatus() }
+        guard("서비스 상태 갱신") { renderServiceState(TranslatorStatus.state.value) }
     }
 
     override fun onDestroy() {
         modelCheckJob?.cancel()
-        translationEngine.close()
+        runCatching { translationEngine.close() }
         super.onDestroy()
+    }
+
+    /** 화면 조작 하나가 예약을 내지 않고 앱이 깨지는 것을 막습니다. */
+    private inline fun guard(what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            android.util.Log.e("FloatingTranslator", "$what 실패", t)
+        }
     }
 
     // ------------------------------------------------------------------ setup
@@ -95,16 +134,20 @@ class MainActivity : AppCompatActivity() {
             false
         )
         binding.languageDropdown.setOnItemClickListener { _, _, position, _ ->
-            val option = Languages.options[position]
-            AppPrefs.setSourceLanguage(this, option.translateTag)
-            refreshModelStatus()
+            guard("원본 언어 저장") {
+                val option = Languages.options[position]
+                AppPrefs.setSourceLanguage(this, option.translateTag)
+                refreshModelStatus()
+            }
         }
     }
 
     private fun observeServiceState() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                TranslatorStatus.state.collect { state -> renderServiceState(state) }
+                TranslatorStatus.state.collect { state ->
+                    guard("서비스 상태 표시") { renderServiceState(state) }
+                }
             }
         }
     }
@@ -205,15 +248,24 @@ class MainActivity : AppCompatActivity() {
         binding.btnDownloadModel.isEnabled = false
 
         modelCheckJob = lifecycleScope.launch {
-            val ready = translationEngine.isModelDownloaded(tag, TranslateLanguage.KOREAN)
-            binding.tvModelStatus.setText(if (ready) R.string.model_ready else R.string.model_missing)
-            binding.tvModelStatus.setTextColor(
-                ContextCompat.getColor(
-                    this@MainActivity,
-                    if (ready) R.color.success else R.color.warning
+            try {
+                val ready = translationEngine.isModelDownloaded(tag, TranslateLanguage.KOREAN)
+                binding.tvModelStatus.setText(if (ready) R.string.model_ready else R.string.model_missing)
+                binding.tvModelStatus.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (ready) R.color.success else R.color.warning
+                    )
                 )
-            )
-            binding.btnDownloadModel.isEnabled = !ready
+                binding.btnDownloadModel.isEnabled = !ready
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                // ML Kit 초기화·모델 조회 실패가 앱 종료로 이어지지 않게 합니다.
+                android.util.Log.e("FloatingTranslator", "모델 상태 확인 실패", t)
+                binding.tvModelStatus.setText(R.string.model_missing)
+                binding.btnDownloadModel.isEnabled = true
+            }
         }
     }
 
@@ -225,15 +277,24 @@ class MainActivity : AppCompatActivity() {
         binding.tvModelStatus.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
 
         lifecycleScope.launch {
-            val result = translationEngine.downloadModel(tag, TranslateLanguage.KOREAN)
-            binding.progressModel.visibility = View.GONE
-            if (result.isSuccess) {
-                binding.tvModelStatus.setText(R.string.model_ready)
-                binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.success))
-                showSnackbar(getString(R.string.model_downloaded))
-            } else {
+            try {
+                val result = translationEngine.downloadModel(tag, TranslateLanguage.KOREAN)
+                binding.progressModel.visibility = View.GONE
+                if (result.isSuccess) {
+                    binding.tvModelStatus.setText(R.string.model_ready)
+                    binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.success))
+                    showSnackbar(getString(R.string.model_downloaded))
+                } else {
+                    binding.tvModelStatus.setText(R.string.model_download_failed)
+                    binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.danger))
+                    binding.btnDownloadModel.isEnabled = true
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.e("FloatingTranslator", "모델 다운로드 실패", t)
+                binding.progressModel.visibility = View.GONE
                 binding.tvModelStatus.setText(R.string.model_download_failed)
-                binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.danger))
                 binding.btnDownloadModel.isEnabled = true
             }
         }
