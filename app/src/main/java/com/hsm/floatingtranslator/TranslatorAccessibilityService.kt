@@ -41,13 +41,16 @@ import com.hsm.floatingtranslator.ocr.TextRecognizerFactory
 import com.hsm.floatingtranslator.overlay.TranslationOverlayView
 import com.hsm.floatingtranslator.translation.TranslationEngine
 import com.hsm.floatingtranslator.translation.TranslationEngines
+import com.hsm.floatingtranslator.translation.describeTranslationFailure
 import com.hsm.floatingtranslator.util.AppPrefs
 import com.hsm.floatingtranslator.util.BitmapMemory
 import com.hsm.floatingtranslator.util.DragTracker
 import com.hsm.floatingtranslator.util.FloatingControlPosition
 import com.hsm.floatingtranslator.util.ReadPacer
 import com.hsm.floatingtranslator.util.ScreenshotBudget
+import com.hsm.floatingtranslator.util.TranslationBudget
 import com.hsm.floatingtranslator.util.TranslatorStatus
+import com.hsm.floatingtranslator.util.withStageBudget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -181,6 +184,12 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     /** 한 번에 하나의 읽기·번역만 돌도록 하는 잠금. 새 작업이 이전 작업을 대기시킵니다. */
     private val workMutex = Mutex()
+
+    /**
+     * 한 번의 읽기·번역에 쓸 수 있는 시간 예산(v3.0.3 — 무한 로딩 방지).
+     * 단계별(모델 20초·OCR 8초·블록 5초)과 전체(30초) 상한을 함께 지킵니다.
+     */
+    private val readBudget = TranslationBudget()
 
     private var floatingVisible = false
     private var realtimeEnabled = false
@@ -808,6 +817,11 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
     /**
      * 지금 화면을 읽어 번역하고 원문 자리에 그립니다.
+     *
+     * v3.0.3: **어떤 경우에도** 이 함수는 [readBudget] 의 전체 상한(30초) 안에 끝나고,
+     * `finally` 에서 진행 표시(로딩 스피너)를 반드시 내립니다. v3.0.2 까지는 ML Kit 호출에
+     * 상한이 없어, 모델 다운로드가 멈추면 스피너가 영원히 돌고 잠금이 풀리지 않아 다시 눌러도
+     * 같은 자리에서 기다렸습니다.
      * @param manual 사용자가 동그라미를 눌렀을 때(true) — 항상 스크린샷 OCR까지 확인합니다.
      */
     private suspend fun readAndTranslate(manual: Boolean) {
@@ -818,81 +832,17 @@ class TranslatorAccessibilityService : AccessibilityService() {
             var usedOcr = false
             try {
                 setControlBusy(true)
-
-                val screen = screenSize()
-                val safe = safeArea()
-                val screenRect = Rect(0, 0, screen.x, screen.y)
-                val minBlockSize = dp(MIN_BLOCK_SIZE_DP)
-
-                val root = runCatching { rootInActiveWindow }.getOrNull()
-
-                // 지금 맨 앞의 창이 내 앱(설정 화면)이면 번역할 것이 없습니다.
-                // 그대로 두면 내 앱 화면을 스크린샷으로 찍어 OCR·모델 다운로드를 돌리게 됩니다.
-                if (root != null && runCatching { root.packageName?.toString() }.getOrNull() == packageName) {
-                    if (manual) toast(getString(R.string.manual_on_own_screen))
-                    return
+                // 안전망: 단계 상한의 합이 전체 상한보다 커도, 어떤 단계가 응답하지 않아도
+                // 이 시간이면 끝내고 finally 에서 로딩을 내립니다.
+                val usedOcrNow = withTimeoutOrNull(readBudget.overall) {
+                    readScreen(manual, startedAt)
                 }
-
-                var nodeBlocks = if (root == null) {
-                    emptyList()
+                if (usedOcrNow == null) {
+                    Log.w(TAG, "읽기·번역이 ${readBudget.overall}ms 안에 끝나지 않아 중단했습니다")
+                    if (manual) toast(getString(R.string.read_timeout))
                 } else {
-                    withContext(Dispatchers.Default) {
-                        ScreenTextReader.collectBlocks(
-                            root = root,
-                            ownPackage = packageName,
-                            screen = screenRect,
-                            contentTop = safe.top,
-                            contentBottom = safe.bottom,
-                            minBlockSizePx = minBlockSize,
-                            maxNodes = if (manual) MANUAL_MAX_NODES else AUTO_MAX_NODES
-                        )
-                    }
+                    usedOcr = usedOcrNow
                 }
-                nodeBlocks = ScreenBlockMerger.toLines(nodeBlocks, screen.x)
-
-                val nodeChars = nodeBlocks.sumOf { it.text.length }
-                val wantsOcr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    (manual || nodeBlocks.isEmpty() || nodeChars < NODE_TEXT_MIN_CHARS)
-
-                var blocks = nodeBlocks
-                if (wantsOcr) {
-                    // 간격·메모리 여유·실패 물러서기를 확인하고, 비트맵은 항상 회수합니다.
-                    val ocrResult = ocrBlocks(manual, screen, safe, minBlockSize)
-                    if (ocrResult != null) {
-                        usedOcr = true
-                        if (ocrResult.isNotEmpty()) {
-                            blocks = ScreenBlockMerger.mergeWithOcr(nodeBlocks, ocrResult)
-                        }
-                    }
-                }
-
-                blocks = blocks.take(MAX_TRANSLATION_BLOCKS)
-                if (blocks.isEmpty()) {
-                    if (manual) toast(getString(R.string.no_text_found))
-                    return
-                }
-
-                val signature = ScreenTextReader.normalize(blocks.joinToString("\u0001") { it.text })
-                if (!manual) {
-                    if (signature == lastScreenSignature && overlayHasTranslations()) {
-                        // 같은 화면: 다음 읽기 간격을 늘려 물러섭니다.
-                        pacer.onSameScreen()
-                        return
-                    }
-                    val suppressed = suppressedSignature
-                    if (suppressed != null &&
-                        ScreenTextFilter.similarity(signature, suppressed) >= SAME_SCREEN_SIMILARITY
-                    ) {
-                        pacer.onSameScreen()
-                        return
-                    }
-                }
-
-                lastScreenSignature = signature
-                pacer.onNewScreen()
-                suppressedSignature = null
-
-                showTranslations(blocks, manual)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -913,6 +863,90 @@ class TranslatorAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * 화면 한 번 읽기: 노드 수집 → 필요한 경우 스크린샷 OCR → 번역문 그리기.
+     * 전체 시간 상한·진행 표시·잠금은 [readAndTranslate] 가 맡고, 이 함수는 한 번의 내용만 담당합니다.
+     * @return 스크린샷 OCR 을 썼으면 true.
+     */
+    private suspend fun readScreen(manual: Boolean, startedAt: Long): Boolean {
+        var usedOcr = false
+        val screen = screenSize()
+        val safe = safeArea()
+        val screenRect = Rect(0, 0, screen.x, screen.y)
+        val minBlockSize = dp(MIN_BLOCK_SIZE_DP)
+
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+
+        // 지금 맨 앞의 창이 내 앱(설정 화면)이면 번역할 것이 없습니다.
+        // 그대로 두면 내 앱 화면을 스크린샷으로 찍어 OCR·모델 다운로드를 돌리게 됩니다.
+        if (root != null && runCatching { root.packageName?.toString() }.getOrNull() == packageName) {
+            if (manual) toast(getString(R.string.manual_on_own_screen))
+            return usedOcr
+        }
+
+        var nodeBlocks = if (root == null) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                ScreenTextReader.collectBlocks(
+                    root = root,
+                    ownPackage = packageName,
+                    screen = screenRect,
+                    contentTop = safe.top,
+                    contentBottom = safe.bottom,
+                    minBlockSizePx = minBlockSize,
+                    maxNodes = if (manual) MANUAL_MAX_NODES else AUTO_MAX_NODES
+                )
+            }
+        }
+        nodeBlocks = ScreenBlockMerger.toLines(nodeBlocks, screen.x)
+
+        val nodeChars = nodeBlocks.sumOf { it.text.length }
+        val wantsOcr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            (manual || nodeBlocks.isEmpty() || nodeChars < NODE_TEXT_MIN_CHARS)
+
+        var blocks = nodeBlocks
+        if (wantsOcr) {
+            // 간격·메모리 여유·실패 물러서기를 확인하고, 비트맵은 항상 회수합니다.
+            val ocrResult = ocrBlocks(manual, screen, safe, minBlockSize, startedAt)
+            if (ocrResult != null) {
+                usedOcr = true
+                if (ocrResult.isNotEmpty()) {
+                    blocks = ScreenBlockMerger.mergeWithOcr(nodeBlocks, ocrResult)
+                }
+            }
+        }
+
+        blocks = blocks.take(MAX_TRANSLATION_BLOCKS)
+        if (blocks.isEmpty()) {
+            if (manual) toast(getString(R.string.no_text_found))
+            return usedOcr
+        }
+
+        val signature = ScreenTextReader.normalize(blocks.joinToString("\u0001") { it.text })
+        if (!manual) {
+            if (signature == lastScreenSignature && overlayHasTranslations()) {
+                // 같은 화면: 다음 읽기 간격을 늘려 물러섭니다.
+                pacer.onSameScreen()
+                return usedOcr
+            }
+            val suppressed = suppressedSignature
+            if (suppressed != null &&
+                ScreenTextFilter.similarity(signature, suppressed) >= SAME_SCREEN_SIMILARITY
+            ) {
+                pacer.onSameScreen()
+                return usedOcr
+            }
+        }
+
+        lastScreenSignature = signature
+        pacer.onNewScreen()
+        suppressedSignature = null
+
+        showTranslations(blocks, manual, startedAt)
+        return usedOcr
+    }
+
+    /**
      * 메모리 부족에서 복구합니다. 화면 전체를 덮는 오버레이 창을 먼저 닫아 큰 버퍼를 돌려주고,
      * 번역 캐시를 비우고, 다음 읽기 간격을 늘립니다.
      */
@@ -927,8 +961,24 @@ class TranslatorAccessibilityService : AccessibilityService() {
     /**
      * 블록을 오버레이에 올리고, 번역이 끝나는 블록부터 하나씩 그립니다.
      * 전체 번역을 기다리지 않아 화면이 빨리 채워집니다.
+     *
+     * v3.0.3: 번역 모델 준비를 **여기서 한 번** 확인합니다(예산 20초). 준비되지 않으면 로딩을
+     * 풀고 원인을 알려 줍니다. 예전에는 블록마다 모델 다운로드를 타임아웃 없이 기다려,
+     * 모델이 없으면 로딩이 영원히 돌았습니다.
      */
-    private suspend fun showTranslations(blocks: List<ScreenBlock>, manual: Boolean) {
+    private suspend fun showTranslations(
+        blocks: List<ScreenBlock>,
+        manual: Boolean,
+        startedAt: Long
+    ) {
+        val source = AppPrefs.getSourceLanguage(this)
+        val modelProblem = prepareModel(source, startedAt)
+        if (modelProblem != null) {
+            Log.w(TAG, "번역 모델 준비 실패: $modelProblem")
+            if (manual) toast(getString(R.string.model_not_ready, modelProblem))
+            return
+        }
+
         val view = ensureOverlay()
         if (view == null) {
             if (manual) toast(getString(R.string.permission_needed_overlay))
@@ -937,8 +987,6 @@ class TranslatorAccessibilityService : AccessibilityService() {
 
         val items = blocks.map { TranslationOverlayView.Item(it.text, Rect(it.rect)) }
         val generation = view.setItems(items)
-        val source = AppPrefs.getSourceLanguage(this)
-        noticeModelIfNeeded(source)
 
         var drawn = 0
         var failed = 0
@@ -949,7 +997,7 @@ class TranslatorAccessibilityService : AccessibilityService() {
                 ensureActive()
                 if (!view.isCurrent(generation)) return@withContext
 
-                val translated = translateBlock(items[index].original, source)
+                val translated = translateBlock(items[index].original, source, startedAt)
                 if (translated.isNullOrBlank()) {
                     failed++
                     continue
@@ -973,26 +1021,67 @@ class TranslatorAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 번역 모델이 아직 없으면 한 번만 안내합니다(첫 번역 때 자동으로 내려받습니다). */
-    private suspend fun noticeModelIfNeeded(source: String) {
-        if (source in modelNoticeShown) return
-        modelNoticeShown.add(source)
-        val ready = runCatching {
-            translationEngine.isModelDownloaded(source, TranslateLanguage.KOREAN)
-        }.getOrDefault(true)
-        if (!ready) toast(getString(R.string.model_preparing))
+    /**
+     * 번역 모델을 **한 번만** 준비합니다(이미 있으면 즉시 null). 준비는 모델 단계 예산
+     * (기본 20초) 안에서만 기다리고, 넘기거나 실패하면 **이유**를 돌려줍니다.
+     *
+     * 모델이 없다고 확인되면 "준비 중" 안내를 언어별로 한 번 띄운 뒤 다운로드를 시도합니다.
+     * 확인 자체가 실패하면(Play 서비스 일시 오류) 예전처럼 번역을 시도합니다.
+     */
+    private suspend fun prepareModel(source: String, startedAt: Long): String? {
+        val limitMs = readBudget.stageTimeoutMs(TranslationBudget.Stage.MODEL, elapsedSince(startedAt))
+        if (limitMs <= 0L) return "전체 시간 예산을 다 써서 모델 확인을 건너뛰었습니다"
+
+        val outcome: Result<Unit>? = readBudget.withStageBudget(
+            TranslationBudget.Stage.MODEL,
+            elapsedSince(startedAt)
+        ) {
+            val ready = runCatching {
+                translationEngine.isModelDownloaded(source, TranslateLanguage.KOREAN)
+            }.getOrDefault(true)
+            if (ready) {
+                Result.success(Unit)
+            } else {
+                noticeModelOnce(source)
+                translationEngine.downloadModel(source, TranslateLanguage.KOREAN)
+            }
+        }
+        return when {
+            outcome == null -> "모델 준비가 ${limitMs}ms 안에 끝나지 않았습니다"
+            outcome.isSuccess -> null
+            else -> describeTranslationFailure(outcome.exceptionOrNull())
+        }
     }
 
-    /** 블록 하나를 번역합니다. 같은 문구는 캐시에서 즉시 돌려줍니다. */
-    private suspend fun translateBlock(text: String, source: String): String? {
+    /** 모델을 처음 받기 전에 언어별로 한 번만 안내합니다. */
+    private fun noticeModelOnce(source: String) {
+        if (!modelNoticeShown.add(source)) return
+        toast(getString(R.string.model_preparing))
+    }
+
+    /**
+     * 블록 하나를 번역합니다. 같은 문구는 캐시에서 즉시 돌려줍니다.
+     * 블록마다 예산(기본 5초, 남은 전체 예산이 더 적으면 그만큼)을 지켜, 응답이 없는 블록 하나가
+     * 전체 로딩을 붙잡지 않게 합니다.
+     */
+    private suspend fun translateBlock(text: String, source: String, startedAt: Long): String? {
         val key = "$source|$text"
         synchronized(translationCache) { translationCache[key] }?.let { return it }
 
-        val result = translationEngine.translate(text, source, TranslateLanguage.KOREAN)
+        val result = readBudget.withStageBudget(
+            TranslationBudget.Stage.BLOCK,
+            elapsedSince(startedAt)
+        ) {
+            translationEngine.translate(text, source, TranslateLanguage.KOREAN)
+        }
+        if (result == null) {
+            Log.w(TAG, "블록 번역이 예산을 넘겨 건너뛰었습니다: ${text.take(24)}")
+            return null
+        }
         return result.getOrElse { error ->
             Log.e(TAG, "블록 번역 실패: ${text.take(24)}", error)
             null
-        }?.also { translated ->
+        }?.takeIf { it.isNotBlank() }?.also { translated ->
             synchronized(translationCache) { translationCache[key] = translated }
         }
     }
@@ -1001,10 +1090,20 @@ class TranslatorAccessibilityService : AccessibilityService() {
         bitmap: Bitmap,
         screen: Point,
         safe: Rect,
-        minBlockSize: Int
+        minBlockSize: Int,
+        startedAt: Long
     ): List<ScreenBlock> {
         val script = Languages.optionForTag(AppPrefs.getSourceLanguage(this)).ocrScript
-        val result = recognizerFor(script).process(InputImage.fromBitmap(bitmap, 0)).await()
+        // 문자 인식도 예산(기본 8초) 안에서만 기다립니다. 응답이 없으면 OCR 없이 진행합니다.
+        val result = readBudget.withStageBudget(
+            TranslationBudget.Stage.OCR,
+            elapsedSince(startedAt)
+        ) {
+            recognizerFor(script).process(InputImage.fromBitmap(bitmap, 0)).await()
+        } ?: run {
+            Log.w(TAG, "문자 인식이 예산 안에 끝나지 않아 건너뜁니다")
+            return emptyList()
+        }
         val scaleX = scaleFactor(screen.x, bitmap.width)
         val scaleY = scaleFactor(screen.y, bitmap.height)
         return TextRecognizerFactory.extractBlocks(
@@ -1050,7 +1149,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
         manual: Boolean,
         screen: Point,
         safe: Rect,
-        minBlockSize: Int
+        minBlockSize: Int,
+        startedAt: Long
     ): List<ScreenBlock>? {
         val now = SystemClock.elapsedRealtime()
         if (!screenshotBudget.shouldCapture(now, manual)) {
@@ -1084,7 +1184,7 @@ class TranslatorAccessibilityService : AccessibilityService() {
             coroutineContext.ensureActive()
             // 문자 인식도 메인 스레드가 아니라 기본 디스패처에서(게임과 함께 쓸 때 UI 스레드를 비워 둡니다).
             withContext(Dispatchers.Default) {
-                recognizeBlocks(shot, screen, safe, minBlockSize)
+                recognizeBlocks(shot, screen, safe, minBlockSize, startedAt)
             }
         } catch (e: CancellationException) {
             throw e
@@ -1188,12 +1288,29 @@ class TranslatorAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * 진행 표시(로딩 스피너)를 켜고 끕니다. 어떤 스레드에서 불러도 **항상 메인 스레드에서**
+     * 실행되도록 맞춥니다(v3.0.3). 창(view) 조작을 다른 스레드에서 하면 예외로 프로세스가
+     * 종료될 수 있고, 그 예외가 finally 를 막으면 스피너가 켜진 채로 남습니다.
+     */
     private fun setControlBusy(value: Boolean) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyControlBusy(value)
+        } else {
+            mainHandler.post { guard("진행 표시") { applyControlBusy(value) } }
+        }
+    }
+
+    private fun applyControlBusy(value: Boolean) {
         val root = controlView ?: return
         root.findViewById<ProgressBar>(R.id.progressFloating)?.visibility =
             if (value) View.VISIBLE else View.GONE
         root.findViewById<View>(R.id.ivFloatingIcon)?.alpha = if (value) 0.2f else 1f
     }
+
+    /** 예산 계산용 경과 시간(ms). */
+    private fun elapsedSince(startedAt: Long): Long =
+        SystemClock.elapsedRealtime() - startedAt
 
     // ------------------------------------------------------------------ helpers
 

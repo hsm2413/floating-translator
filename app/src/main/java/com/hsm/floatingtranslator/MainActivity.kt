@@ -2,6 +2,7 @@ package com.hsm.floatingtranslator
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -9,6 +10,7 @@ import android.provider.Settings
 import android.view.View
 import android.view.accessibility.AccessibilityManager
 import android.widget.ArrayAdapter
+import android.widget.Filter
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -23,16 +25,27 @@ import com.hsm.floatingtranslator.databinding.ActivityMainBinding
 import com.hsm.floatingtranslator.language.Languages
 import com.hsm.floatingtranslator.translation.TranslationEngine
 import com.hsm.floatingtranslator.translation.TranslationEngines
+import com.hsm.floatingtranslator.translation.TranslationTimeoutException
+import com.hsm.floatingtranslator.translation.describeTranslationFailure
 import com.hsm.floatingtranslator.util.AppPrefs
 import com.hsm.floatingtranslator.util.TranslatorStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Setup screen: the two permissions (overlay + accessibility), source language, model download,
  * and showing / hiding the floating control. No screen-sharing consent is involved anymore.
  */
 class MainActivity : AppCompatActivity() {
+
+    private companion object {
+        /**
+         * 모델 다운로드 상한(v3.0.3). 넘기면 무한 대기 대신 실패로 끝내고 원인을 보여 줍니다.
+         * (ML Kit 안쪽에도 같은 상한이 있지만, 화면이 "다운로드 중"에서 멈추지 않도록 여기서도 건다)
+         */
+        const val MODEL_DOWNLOAD_TIMEOUT_MS = 25_000L
+    }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var translationEngine: TranslationEngine
@@ -127,8 +140,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupLanguageDropdown() {
         val labels = Languages.options.map { getString(it.labelRes) }
-        val adapter = ArrayAdapter(this, R.layout.item_dropdown, labels)
+        // v3.0.3: 기본 ArrayAdapter 를 쓰면 AutoCompleteTextView 가 지금 글자("영어")로 목록을
+        // 걸러 선택지 하나만 보였습니다. 필터하지 않는 어댑터로 전체 언어를 항상 보여 줍니다.
+        val adapter = NoFilterArrayAdapter(this, R.layout.item_dropdown, labels)
         binding.languageDropdown.setAdapter(adapter)
+        binding.languageDropdown.threshold = 0
+        binding.languageDropdown.setOnClickListener {
+            guard("언어 목록 열기") { binding.languageDropdown.showDropDown() }
+        }
         binding.languageDropdown.setText(
             labels[Languages.indexOfTag(selectedLanguageTag)],
             false
@@ -278,26 +297,48 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             try {
-                val result = translationEngine.downloadModel(tag, TranslateLanguage.KOREAN)
-                binding.progressModel.visibility = View.GONE
-                if (result.isSuccess) {
-                    binding.tvModelStatus.setText(R.string.model_ready)
-                    binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.success))
-                    showSnackbar(getString(R.string.model_downloaded))
-                } else {
-                    binding.tvModelStatus.setText(R.string.model_download_failed)
-                    binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.danger))
-                    binding.btnDownloadModel.isEnabled = true
+                val result = withTimeoutOrNull(MODEL_DOWNLOAD_TIMEOUT_MS) {
+                    translationEngine.downloadModel(tag, TranslateLanguage.KOREAN)
                 }
+                binding.progressModel.visibility = View.GONE
+                if (result == null) {
+                    // 25초 안에 응답이 없으면 이유를 남기고 끝냅니다(스피너가 계속 돌지 않게).
+                    showModelFailure(
+                        TranslationTimeoutException(
+                            "모델 다운로드가 ${MODEL_DOWNLOAD_TIMEOUT_MS / 1000}초 안에 끝나지 않았습니다"
+                        )
+                    )
+                    return@launch
+                }
+                result.fold(
+                    onSuccess = {
+                        binding.tvModelStatus.setText(R.string.model_ready)
+                        binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.success))
+                        showSnackbar(getString(R.string.model_downloaded))
+                    },
+                    onFailure = { error -> showModelFailure(error) }
+                )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                android.util.Log.e("FloatingTranslator", "모델 다운로드 실패", t)
-                binding.progressModel.visibility = View.GONE
-                binding.tvModelStatus.setText(R.string.model_download_failed)
-                binding.btnDownloadModel.isEnabled = true
+                showModelFailure(t)
             }
         }
+    }
+
+    /**
+     * 다운로드 실패를 **원인과 함께** 보여 줍니다(v3.0.3). "받지 못했어요"만 뜨면 Google Play
+     * 서비스 문제인지 네트워크(VPN·DNS) 문제인지 알 수 없었습니다. 상태 줄에는 짧은 원인,
+     * 스낵바에는 같은 원인과 확인할 곳을 보여 주고, 전체 내용은 logcat 에 남깁니다.
+     */
+    private fun showModelFailure(error: Throwable?) {
+        val reason = describeTranslationFailure(error)
+        android.util.Log.e("FloatingTranslator", "모델 다운로드 실패: $reason", error)
+        binding.progressModel.visibility = View.GONE
+        binding.tvModelStatus.setText(getString(R.string.model_download_failed_reason, reason))
+        binding.tvModelStatus.setTextColor(ContextCompat.getColor(this, R.color.danger))
+        binding.btnDownloadModel.isEnabled = true
+        showSnackbar("$reason\n${getString(R.string.model_download_failed_hint)}")
     }
 
     // ------------------------------------------------------------------ service control
@@ -373,3 +414,36 @@ class MainActivity : AppCompatActivity() {
         snackbar.show()
     }
 }
+
+/**
+ * 언어 목록이 현재 선택값으로 걸러지지 않게 하는 어댑터 (v3.0.3).
+ *
+ * `MaterialAutoCompleteTextView` 는 화면에 적혀 있는 글자("영어")로 목록을 필터링합니다.
+ * 기본 `ArrayAdapter` 를 그대로 쓰면 14개 선택지 중 "영어" 하나만 남아, 사용자에게는
+ * "원본 언어가 왜 영어밖에 없나"로 보였습니다. 필터가 항상 전체 목록을 돌려주게 해서
+ * 언제나 14개가 모두 보이게 합니다.
+ */
+private class NoFilterArrayAdapter(
+    context: Context,
+    resource: Int,
+    private val allLabels: List<String>
+) : ArrayAdapter<String>(context, resource, allLabels) {
+
+    private val allItemsFilter = object : Filter() {
+        override fun performFiltering(constraint: CharSequence?): FilterResults =
+            FilterResults().apply {
+                // 입력한 글자와 상관없이 전체 목록.
+                values = allLabels
+                count = allLabels.size
+            }
+
+        @Suppress("UNCHECKED_CAST")
+        override fun publishResults(constraint: CharSequence?, results: FilterResults?) {
+            // 목록 자체는 바꾸지 않고(14개 그대로) 화면만 다시 그립니다.
+            notifyDataSetChanged()
+        }
+    }
+
+    override fun getFilter(): Filter = allItemsFilter
+}
+

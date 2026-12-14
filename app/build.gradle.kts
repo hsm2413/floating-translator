@@ -11,8 +11,8 @@ android {
         applicationId = "com.hsm.floatingtranslator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "3.0.2"
+        versionCode = 7
+        versionName = "3.0.3"
 
         vectorDrawables {
             useSupportLibrary = true
