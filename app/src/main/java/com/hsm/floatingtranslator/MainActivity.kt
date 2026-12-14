@@ -34,8 +34,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Setup screen: the two permissions (overlay + accessibility), source language, model download,
- * and showing / hiding the floating control. No screen-sharing consent is involved anymore.
+ * Setup screen: the two permissions (overlay + accessibility), source language, an optional offline
+ * (on-device) model download, and showing / hiding the floating control. No screen-sharing consent
+ * is involved anymore.
+ *
+ * v3.1.0: 번역은 모델을 기다리지 않습니다. 모델이 없으면 인터넷으로 바로 번역되므로, 이 화면의
+ * 모델 줄은 "지금 바로 쓸 수 있는지"를 알려 주고 다운로드는 **선택**으로 남깁니다.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -269,23 +273,38 @@ class MainActivity : AppCompatActivity() {
         modelCheckJob = lifecycleScope.launch {
             try {
                 val ready = translationEngine.isModelDownloaded(tag, TranslateLanguage.KOREAN)
-                binding.tvModelStatus.setText(if (ready) R.string.model_ready else R.string.model_missing)
-                binding.tvModelStatus.setTextColor(
-                    ContextCompat.getColor(
-                        this@MainActivity,
-                        if (ready) R.color.success else R.color.warning
-                    )
-                )
-                binding.btnDownloadModel.isEnabled = !ready
+                renderModelState(ready)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 // ML Kit 초기화·모델 조회 실패가 앱 종료로 이어지지 않게 합니다.
+                // (조회가 실패해도 온라인 번역으로 바로 쓸 수 있습니다.)
                 android.util.Log.e("FloatingTranslator", "모델 상태 확인 실패", t)
-                binding.tvModelStatus.setText(R.string.model_missing)
-                binding.btnDownloadModel.isEnabled = true
+                renderModelState(offlineReady = false)
             }
         }
+    }
+
+    /**
+     * 모델 상태 줄을 그립니다(v3.1.0).
+     * - 받아 둔 모델이 있으면: "기기 안 모델 준비됨 · 인터넷 없이도 번역"
+     * - 없으면: "인터넷 연결로 바로 번역돼요 · 모델 없이 사용 가능" (경고가 아니라 안내입니다)
+     *
+     * 다운로드 버튼은 **선택 사항**이라 모델이 이미 있으면 숨깁니다.
+     */
+    private fun renderModelState(offlineReady: Boolean) {
+        binding.tvModelStatus.setText(
+            if (offlineReady) R.string.model_ready else R.string.model_online_ready
+        )
+        binding.tvModelStatus.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (offlineReady) R.color.success else R.color.text_secondary
+            )
+        )
+        binding.progressModel.visibility = View.GONE
+        binding.btnDownloadModel.visibility = if (offlineReady) View.GONE else View.VISIBLE
+        binding.btnDownloadModel.isEnabled = !offlineReady
     }
 
     private fun downloadModel() {
@@ -312,8 +331,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 result.fold(
                     onSuccess = {
-                        binding.tvModelStatus.setText(R.string.model_ready)
-                        binding.tvModelStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.success))
+                        renderModelState(offlineReady = true)
                         showSnackbar(getString(R.string.model_downloaded))
                     },
                     onFailure = { error -> showModelFailure(error) }
@@ -337,6 +355,7 @@ class MainActivity : AppCompatActivity() {
         binding.progressModel.visibility = View.GONE
         binding.tvModelStatus.setText(getString(R.string.model_download_failed_reason, reason))
         binding.tvModelStatus.setTextColor(ContextCompat.getColor(this, R.color.danger))
+        binding.btnDownloadModel.visibility = View.VISIBLE
         binding.btnDownloadModel.isEnabled = true
         showSnackbar("$reason\n${getString(R.string.model_download_failed_hint)}")
     }

@@ -11,9 +11,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 첫 블록에서 영원히 멈췄습니다. 그동안 로딩 스피너는 계속 돌고 `workMutex` 는 잠긴 채로
  * 남아, 사용자가 다시 눌러도 같은 자리에서 기다리기만 했습니다.
  *
+ * v3.1.0 부터 모델 준비는 번역의 전제가 아니게 되어(MODEL 단계는 '확인'만) MODEL 상한을
+ * 2초로 줄였고, 화면 전체를 묶어 번역하는 BATCH 단계를 더했습니다.
+ *
  * 그래서 단계마다 상한을 두고, 동시에 **한 번의 읽기 전체**에도 상한을 둡니다.
  * 각 단계에 주는 시간은 `min(단계 상한, 남은 전체 예산)` 입니다. 앞 단계가 예산을 많이 쓰면
- * 뒤 단계는 남은 만큼만 씁니다. 단계 상한의 합(20+8+5초)이 전체 상한(30초)보다 커도,
+ * 뒤 단계는 남은 만큼만 씁니다. 단계 상한의 합(2+8+5+12초)이 전체 상한(30초)보다 커도,
  * 어떤 조합에서도 전체 상한을 넘겨 기다리는 일은 없습니다.
  *
  * 시계는 호출자가 넘겨 줍니다(테스트에서 결정적으로 검증하려고).
@@ -22,11 +25,12 @@ class TranslationBudget(
     private val overallMs: Long = OVERALL_MS,
     private val modelMs: Long = MODEL_MS,
     private val ocrMs: Long = OCR_MS,
-    private val blockMs: Long = BLOCK_MS
+    private val blockMs: Long = BLOCK_MS,
+    private val batchMs: Long = BATCH_MS
 ) {
 
     /** 예산을 나눠 쓰는 단계. */
-    enum class Stage { MODEL, OCR, BLOCK }
+    enum class Stage { MODEL, OCR, BLOCK, BATCH }
 
     /** 한 번의 읽기 전체 상한(ms). */
     val overall: Long
@@ -37,6 +41,7 @@ class TranslationBudget(
         Stage.MODEL -> modelMs
         Stage.OCR -> ocrMs
         Stage.BLOCK -> blockMs
+        Stage.BATCH -> batchMs
     }
 
     /** 전체 예산 중 남은 시간(ms). 시계가 거꾸로 가도 전체 예산을 넘지 않습니다. */
@@ -54,14 +59,21 @@ class TranslationBudget(
         /** 한 번의 읽기·번역 전체 상한. 이 시간이 지나면 로딩 표시를 반드시 내립니다. */
         const val OVERALL_MS = 30_000L
 
-        /** 번역 모델 확인·다운로드 상한(첫 실행에서 30MB를 받는 시간을 포함). */
-        const val MODEL_MS = 20_000L
+        /**
+         * 기기 안 모델이 있는지 확인하는 상한 (v3.1.0).
+         * 모델 다운로드는 이제 번역의 전제가 아니므로 **기다리지 않습니다**. 확인이 2초 안에
+         * 끝나지 않거나 모델이 없으면 곧바로 온라인 번역으로 갑니다.
+         */
+        const val MODEL_MS = 2_000L
 
         /** 문자 인식(접근성 노드 부족 시 스크린샷 OCR) 상한. */
         const val OCR_MS = 8_000L
 
-        /** 블록 하나 번역 상한. */
+        /** 블록 하나 번역 상한(개별 번역·폴백 경로). */
         const val BLOCK_MS = 5_000L
+
+        /** 화면 전체 블록을 묶어 온라인으로 번역하는 상한. */
+        const val BATCH_MS = 12_000L
     }
 }
 

@@ -24,18 +24,32 @@ class TranslationBudgetTest {
     fun defaultLimitsFollowTheAgreedNumbers() {
         val budget = TranslationBudget()
         assertEquals(30_000L, budget.overall)
-        assertEquals(20_000L, budget.limitMs(TranslationBudget.Stage.MODEL))
+        assertEquals("v3.1.0: 모델은 '확인'만 하므로 2초", 2_000L, budget.limitMs(TranslationBudget.Stage.MODEL))
         assertEquals(8_000L, budget.limitMs(TranslationBudget.Stage.OCR))
         assertEquals(5_000L, budget.limitMs(TranslationBudget.Stage.BLOCK))
+        assertEquals(12_000L, budget.limitMs(TranslationBudget.Stage.BATCH))
     }
 
     @Test
     fun atStartEveryStageGetsItsOwnLimit() {
         val budget = TranslationBudget()
-        assertEquals(20_000L, budget.stageTimeoutMs(TranslationBudget.Stage.MODEL, elapsedMs = 0L))
+        assertEquals(2_000L, budget.stageTimeoutMs(TranslationBudget.Stage.MODEL, elapsedMs = 0L))
         assertEquals(8_000L, budget.stageTimeoutMs(TranslationBudget.Stage.OCR, elapsedMs = 0L))
         assertEquals(5_000L, budget.stageTimeoutMs(TranslationBudget.Stage.BLOCK, elapsedMs = 0L))
+        assertEquals(12_000L, budget.stageTimeoutMs(TranslationBudget.Stage.BATCH, elapsedMs = 0L))
         assertFalse(budget.exhausted(0L))
+    }
+
+    /** v3.1.0: 모델이 없으면 2초만 확인하고 바로 온라인 블록 번역(12초)으로 넘어가야 합니다. */
+    @Test
+    fun onlineBatchingStillFitsInsideTheOverallBudget() {
+        val budget = TranslationBudget()
+        val afterModelCheck = budget.stageTimeoutMs(TranslationBudget.Stage.MODEL, elapsedMs = 0L)
+        assertEquals(2_000L, afterModelCheck)
+        assertEquals(12_000L, budget.stageTimeoutMs(TranslationBudget.Stage.BATCH, elapsedMs = afterModelCheck))
+        assertTrue("모델 확인 + 블록 번역이 전체 예산 안에 들어갑니다", afterModelCheck + 12_000L < budget.overall)
+        // 남은 예산이 줄면 블록 번역도 그만큼만 준다.
+        assertEquals(3_000L, budget.stageTimeoutMs(TranslationBudget.Stage.BATCH, elapsedMs = 27_000L))
     }
 
     @Test
@@ -84,8 +98,15 @@ class TranslationBudgetTest {
 
     @Test
     fun customBudgetIsUsedAsGiven() {
-        val budget = TranslationBudget(overallMs = 1_000L, modelMs = 900L, ocrMs = 300L, blockMs = 200L)
+        val budget = TranslationBudget(
+            overallMs = 1_000L,
+            modelMs = 900L,
+            ocrMs = 300L,
+            blockMs = 200L,
+            batchMs = 400L
+        )
         assertEquals(900L, budget.stageTimeoutMs(TranslationBudget.Stage.MODEL, 0L))
+        assertEquals(400L, budget.stageTimeoutMs(TranslationBudget.Stage.BATCH, 0L))
         // 남은 예산(100ms)이 블록 상한(200ms)보다 작으면 남은 만큼만 준다.
         assertEquals(100L, budget.stageTimeoutMs(TranslationBudget.Stage.BLOCK, 900L))
         assertEquals(0L, budget.stageTimeoutMs(TranslationBudget.Stage.BLOCK, 1_000L))

@@ -7,7 +7,8 @@
 - **스크롤하면 잔상 없음**: 화면이 움직이면 떠 있던 번역문을 즉시 지우고, 멈춘 뒤(약 0.7초) 새 화면을 다시 번역합니다.
 - **화면 공유(MediaProjection) 팝업 없음**: 접근성 서비스로 글자와 위치를 읽습니다. 이미지·웹툰처럼 노드가 없는 화면만 API 30+ 스크린샷 OCR로 보완합니다.
 - **한국어·숫자는 그대로**: 이미 한국어인 UI와 숫자·기호는 번역하지 않아 원래 화면이 깔끔하게 유지됩니다.
-- 글자 인식과 번역은 **모두 기기 안에서** 이루어집니다. 화면은 저장되지 않습니다.
+- **모델 다운로드 없이 바로 번역**: 기기 안 번역 모델이 없으면 내려받기를 기다리지 않고 **인터넷 번역으로 즉시** 번역합니다. 모델이 이미 있으면 기기 안에서 번역하고, 원하면 오프라인용 모델을 따로 받아 둘 수 있습니다.
+- 글자 인식(ML Kit Text Recognition)은 항상 기기 안에서, 번역은 기기 안 모델이 있으면 기기 안에서·없으면 온라인 번역 서비스로 글자만 보내 처리합니다. 화면 이미지는 저장하지 않습니다.
 
 ---
 
@@ -15,14 +16,16 @@
 
 | 화면 / 구성 | 설명 |
 |---|---|
-| 메인 화면 (`MainActivity`) | 권한 상태(다른 앱 위에 표시 / 접근성 서비스), 원본 언어 선택, 번역 모델 다운로드, 플로팅 띄우기·끄기 |
+| 메인 화면 (`MainActivity`) | 권한 상태(다른 앱 위에 표시 / 접근성 서비스), 원본 언어 선택, 오프라인 모델(선택) 상태·다운로드, 플로팅 띄우기·끄기 |
 | 플로팅 컨트롤 (`overlay_floating_control.xml`) | 화면 위 필 형태 컨트롤. **번역 동그라미**(탭=즉시 번역, 끌기=이동·가장자리 스냅) + **실시간 켜짐/꺼짐 칩** + **눈 아이콘(번역문만 지우기)** + **× (플로팅 끄기)** |
 | `TranslatorAccessibilityService` | 접근성 이벤트 → 디바운스 → 화면 글자·좌표 수집 → 번역 → 오버레이 그리기. 컨트롤·오버레이 창도 이 서비스가 직접 관리 |
 | `overlay/TranslationOverlayView` | 화면 전체 투명 뷰. 블록의 `Rect` 위치에 반투명 둥근 박스 + 흰 번역문을 그리고, 번역문 길이에 맞춰 글자 크기를 줄여 박스 안에 맞춤 |
 | `access/ScreenTextReader` | 접근성 트리에서 **글자 + `getBoundsInScreen` 좌표** 수집(리프 노드만, 내 앱·비밀번호·주소창·시스템 바 제외) || `access/ScreenBlock`, `ScreenBlockMerger` | 블록 모델과 병합 규칙: 같은 줄 합치기, 부모/자식·OCR 중복 제거, 겹침 비율 계산 — 안드로이드 API 없이 시험 가능한 순수 로직 |
 | `access/ScreenTextFilter` | URL·추적 파라미터 판별, 기호/중복 토큰 정리, **한국어·숫자 블록 제외**, 같은 화면 판단(단어 겹침) — 순수 로직 |
 | `ocr/TextRecognizerFactory` | ML Kit 문자 체계별 인식기 생성 + **줄 단위 `boundingBox` → 화면 좌표** 블록 변환 |
-| `translation/TranslationEngine` | 번역 엔진 인터페이스. 기본 구현은 `MlKitTranslationEngine` |
+| `translation/TranslationEngine` | 번역 엔진 인터페이스(단일 번역 + 묶음 번역 `translateBatch`) |
+| `translation/HybridTranslationEngine` | 기본 엔진. 기기 안 모델이 있으면 ML Kit, 없으면 **기다리지 않고** 온라인 번역. 고른 쪽이 실패하면 다른 쪽으로 한 번 더 시도 |
+| `translation/online/` | 온라인 번역: `GoogleTranslateProtocol`(요청 URL·구분자 묶음·분해·언어 코드), `GoogleTranslateResponse`(응답 파서), `OnlineTranslationEngine`(HttpURLConnection·배치·폴백) |
 | `util/ReadPacer`, `util/ScreenshotBudget`, `util/BitmapMemory` | 실시간 읽기 간격·스크린샷 간격/실패 물러서기·스크린샷 메모리 점검 — 게임처럼 이벤트가 잦은 화면에서 앱이 죽지 않게 묶는 규칙(순수 로직, 단위 테스트 대상) |
 
 지원 원본 언어(화면 글자 인식 기준): 영어, 일본어, 중국어(간체), 스페인어, 프랑스어, 독일어, 이탈리아어, 포르투갈어, 베트남어, 인도네시아어, 터키어, 네덜란드어, 폴란드어, 힌디어.
@@ -113,8 +116,13 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    ↓
 이미 한국어이거나 숫자·기호뿐인 블록 제외 (ScreenTextFilter.isTranslatable)
    ↓
-ML Kit Translate 블록별 번역 (source → ko) · 같은 문구는 캐시에서 즉시
-   → 번역이 끝난 블록부터 바로 화면에 표시 (전체 완료를 기다리지 않음)
+번역 방식 선택: 기기 안 모델이 있으면 ML Kit, 없으면 **다운로드를 기다리지 않고** 온라인 번역
+   · 모델 유무는 최대 2초만 확인하고, 응답이 없으면 바로 온라인으로 감
+   ↓
+블록 묶음 번역 (v3.1.0) · 같은 문구는 캐시에서 즉시
+   · 온라인: 블록 최대 18개 · 600자씩 구분자([[PKT1]])로 이어 한 요청에 보냄
+   · 구분자가 사라진 묶음만 그 묶음 블록을 개별 번역으로 폴백
+   · 묶음이 끝날 때마다 그 블록들을 바로 화면에 표시 (전체 완료를 기다리지 않음)
    ↓
 TranslationOverlayView: 각 블록의 원래 Rect 위에 반투명 둥근 박스 + 번역문
 ```
@@ -127,7 +135,7 @@ TranslationOverlayView: 각 블록의 원래 Rect 위에 반투명 둥근 박스
 - **가독성**: 배경 `#D9181A20`(어두운 반투명) + 흰 글자 + 얇은 테두리. 번역문은 박스 폭·높이에 맞춰 글자 크기를 자동으로 줄이고(최소 약 7.5sp), 그래도 넘치면 말줄임.
 - **실시간 부하 제어**: 디바운스 700ms(최대 2초 지연) + 적응형 읽기 간격(0.9~6초) + 동일 화면 서명 스킵·물러서기 + 번역 캐시(400개) + 스크린샷 4초 스로틀/실패 백오프. 내 앱·시스템 UI·키보드 이벤트는 무시합니다. 번역 루프와 문자 인식은 기본 디스패처에서 돌리고, 오버레이 다시 그리기는 프레임당 한 번으로 모읍니다.
 - **화면 하나의 번역 상한**: 한 번에 최대 90블록(읽기 순서). 목록이 아주 긴 화면은 위에서부터 번역합니다.
-- **시간 상한(v3.0.3)**: 모델 준비 20초 · 문자 인식 8초 · 블록 5초, 읽기 전체 30초(`TranslationBudget`). 단계마다 `min(단계 상한, 남은 전체 예산)` 안에서만 ML Kit 응답을 기다리므로, 응답이 없는 호출이 로딩 스피너를 붙잡지 않습니다. 모델은 화면 하나를 번역할 때 **딱 한 번** 준비합니다.
+- **시간 상한(v3.1.0)**: 모델 확인 2초 · 문자 인식 8초 · 블록(개별) 5초 · 묶음 번역 12초, 읽기 전체 30초(`TranslationBudget`). 단계마다 `min(단계 상한, 남은 전체 예산)` 안에서만 기다리므로, 응답이 없는 호출이 로딩 스피너를 붙잡지 않습니다. 모델 **다운로드는 번역의 전제가 아니므로** 번역 중에는 시도하지 않습니다.
 - **종료**: `onUnbind`/`onDestroy`에서 두 창 제거, 인식기·번역 엔진 해제.
 - **게임·고해상도 태블릿 안정화(v3.0.1)**: 게임은 화면에 접근성 글자 노드가 없어서 매 읽기가 스크린샷 OCR로 넘어갑니다. 이때 (1) 캡처 도중 다음 이벤트가 작업을 취소하면 숨긴 오버레이가 되돌아오지 않고 비트맵이 회수되지 않던 문제, (2) 화면 전체 비트맵 할당이 `OutOfMemoryError`로 터지면 서비스 프로세스가 그대로 죽던 문제를 없앴습니다. 캡처는 취소되지 않는 구간에서 수행하고, 비트맵 소유권을 한 곳에서 정리하며, 할당 전에 힙 여유를 확인합니다.
 
@@ -182,7 +190,8 @@ interface TranslationEngine : AutoCloseable {
 
 - 화면 글자는 **번역 결과를 보여 주는 데에만** 쓰고 파일로 저장하지 않습니다. 스크린샷 비트맵은 OCR 직후 `recycle()` 합니다.
 - **비밀번호 입력란(`isPassword`)은 읽지 않습니다.**
-- 텍스트 인식(ML Kit Text Recognition)은 기기에 포함된 모델로, 번역(ML Kit Translate)은 모델 다운로드 후 **기기 안에서** 동작합니다. 모델 다운로드 외에는 화면 내용이 외부로 전송되지 않습니다.
+- 텍스트 인식(ML Kit Text Recognition)은 기기에 포함된 모델로 항상 기기 안에서 동작합니다.
+- **번역(v3.1.0)**: 받아 둔 기기 안 모델이 있으면 기기 안에서 번역합니다. 모델이 없으면 **온라인 번역(Google 번역 웹 엔드포인트)** 으로 화면에서 읽은 **글자만** 보내 번역합니다(화면 이미지는 보내지 않습니다). 오프라인을 원하면 설정 화면에서 모델을 미리 받아 두세요.
 - 접근성 서비스는 화면을 읽을 수 있는 권한이므로, 켜 두는 동안에는 민감한 화면(은행 앱 등)에서 × 로 잠시 꺼 두는 것이 안전합니다.
 
 ---
@@ -205,7 +214,8 @@ floating-translator/
 │     │  ├─ language/Languages.kt
 │     │  ├─ ocr/TextRecognizerFactory.kt
 │     │  ├─ overlay/TranslationOverlayView.kt
-│     │  ├─ translation/TranslationEngine.kt, MlKitTranslationEngine.kt, TranslationEngines.kt
+│     │  ├─ translation/TranslationEngine.kt, HybridTranslationEngine.kt, MlKitTranslationEngine.kt, TranslationEngines.kt
+│     │  ├─ translation/online/GoogleTranslateProtocol.kt, GoogleTranslateResponse.kt, OnlineTranslationEngine.kt
 │     │  └─ util/AppPrefs.kt, TranslatorStatus.kt, ReadPacer.kt, ScreenshotBudget.kt, BitmapMemory.kt, FloatingControlPosition.kt, DragTracker.kt
 │     └─ res/
 │        ├─ xml/accessibility_service_config.xml
@@ -238,6 +248,16 @@ floating-translator/
 ---
 
 ## 12. 변경 이력
+
+### v3.1.0 (versionCode 8) — 모델 없이 인터넷으로 즉시 번역
+- **증상**: “DNS를 꺼도 똑같이 안 돼. 인터넷 연결로 바로 번역하는 방식으로 해 봐.” — ML Kit 번역 모델 다운로드가 되지 않는 기기/네트워크에서 번역이 아예 되지 않았습니다.
+- **원인 구조**: v3.0.3 까지 번역은 `downloadModelIfNeeded` 로 모델을 준비하는 것이 전제였습니다. 모델을 못 받으면 번역 자체를 시작할 수 없었습니다.
+- **해결**: `HybridTranslationEngine` — 기기 안 모델이 있으면 ML Kit, 없으면 **다운로드를 기다리지 않고 즉시 온라인 번역**. 모델 유무 확인은 최대 2초, 응답이 없으면 그대로 온라인으로 진행합니다.
+- **온라인 번역 엔진** (`translation/online/`): `HttpURLConnection` + `org.json` 만 사용(추가 라이브러리 없음). `connectTimeout 5초` · `readTimeout 8초`, `Dispatchers.IO`.
+- **배치 번역**: 화면 하나(최대 90블록)를 90번 요청하지 않습니다. 블록 최대 **18개 · 600자**씩 `[[PKT1]]` 구분자로 묶어 한 요청에 보내고(90블록 → 5요청), 응답을 구분자로 되돌립니다. 구분자가 사라진 묶음만 그 묶음 블록을 개별 번역으로 폴백합니다. 묶음이 끝날 때마다 그 블록부터 화면에 그립니다.
+- **설정 화면**: 모델 줄이 “인터넷 연결로 바로 번역돼요 · 모델 없이 사용 가능” / “기기 안 모델 준비됨 · 인터넷 없이도 번역” 으로 바뀌고, 다운로드 버튼은 **선택 사항**(“오프라인 모델 미리 받기”)으로 남습니다. 모델이 없어도 경고가 아니라 안내로 표시합니다.
+- **안내 문구**: 인터넷도 안 되고 기기 안 모델도 없어 번역을 하나도 못 그리면 “인터넷 연결을 확인해 주세요…” 토스트를 띄우고(20초에 한 번), 어떤 경우에도 `finally` 에서 로딩 스피너를 내립니다.
+- **검증**: 단위 테스트 **130개** 통과(신규 51개: 프로토콜·응답 파서·온라인 엔진 폴백·하이브리드 선택), `lintDebug` 0 errors / 14 warnings(직전과 동일), `assembleDebug -Parm64Only=true` 성공, 16KB `zipalign` 통과, 서명 인증서 SHA-256 `1e1213a2…fad1fe`(v3.0.0~v3.0.3과 동일 → 덮어 설치 가능).
 
 ### v3.0.3 (versionCode 7) — 번역 무한 로딩 · 모델 다운로드 원인 표시 · 언어 목록
 - **무한 로딩 수정(확정)**: `MlKitTranslationEngine.translate()` 가 **블록마다** `downloadModelIfNeeded(...).await()` 를 상한 없이 기다렸고, `translate()`·`recognizeBlocks()`·`readAndTranslate()` 전체에도 타임아웃이 없었습니다. 모델이 없거나 다운로드가 멈추면 첫 블록에서 영원히 멈춰 로딩 스피너가 계속 돌고 `workMutex` 가 잠긴 채로 남아 다시 눌러도 같은 자리에서 기다렸습니다. 이제 **모델 준비는 한 번**만 하고(블록 번역에서는 모델 IPC 없음), 모든 ML Kit 호출이 시간 예산을 거칩니다.

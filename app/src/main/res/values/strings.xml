@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">플로팅 번역</string>
     <string name="app_tagline">화면 글자 위에, 바로 한국어로</string>
-    <string name="app_description">다른 앱을 보는 중에도 화면의 모든 글자를 읽어, 원문 글자 자리 그대로 한국어 번역을 겹쳐 보여 줍니다. 번역문이 떠 있어도 뒤의 앱은 그대로 터치·스크롤할 수 있고, 글자 인식과 번역은 모두 기기 안에서 이루어지며 화면은 저장되지 않습니다.</string>
+    <string name="app_description">다른 앱을 보는 중에도 화면의 모든 글자를 읽어, 원문 글자 자리 그대로 한국어 번역을 겹쳐 보여 줍니다. 번역문이 떠 있어도 뒤의 앱은 그대로 터치·스크롤할 수 있습니다. 화면 이미지는 기기에 저장하지 않으며, 글자 인식은 기기 안에서 합니다. 번역은 받아 둔 기기 안 모델이 있으면 기기 안에서, 없으면 온라인 번역 서비스로 글자만 보내 처리합니다.</string>
 
     <string name="section_permissions">1. 권한 준비</string>
     <string name="section_language">2. 번역할 언어</string>
@@ -26,18 +26,18 @@
 
     <string name="accessibility_service_label">플로팅 번역 · 화면 읽기</string>
     <string name="accessibility_service_summary">현재 화면의 글자를 읽어 한국어로 번역합니다.</string>
-    <string name="accessibility_service_description">화면에 보이는 글자를 읽어 한국어로 번역하기 위해 이 서비스를 사용합니다. 읽은 글자는 번역 결과를 화면에 보여 주는 데에만 쓰고 기기에 저장하거나 외부로 보내지 않습니다. 비밀번호 입력란은 읽지 않습니다. 번역은 모두 기기 안(ML Kit)에서 이루어집니다.</string>
+    <string name="accessibility_service_description">화면에 보이는 글자를 읽어 한국어로 번역하기 위해 이 서비스를 사용합니다. 읽은 글자는 번역 결과를 화면에 보여 주는 데에만 쓰고 기기에 저장하지 않습니다. 번역은 기기 안 모델이 준비돼 있으면 기기 안에서, 없으면 온라인 번역 서비스로 글자만 보내 처리합니다. 비밀번호 입력란은 읽지 않습니다.</string>
 
     <string name="language_label">원본 언어</string>
-    <string name="model_checking">번역 모델 상태 확인 중…</string>
-    <string name="model_ready">번역 모델 준비됨 · 오프라인 번역 가능</string>
-    <string name="model_missing">번역 모델 다운로드 필요 (약 30MB)</string>
-    <string name="model_downloading">번역 모델 다운로드 중…</string>
-    <string name="model_download_failed_reason">모델을 받지 못했어요: %1$s</string>
-    <string name="model_download_failed_hint">Google Play 서비스 업데이트와 네트워크(VPN을 켜 두셨다면 잠시 끄기)를 확인한 뒤 다시 시도해 보세요.</string>
-    <string name="model_downloaded">번역 모델을 준비했어요.</string>
-    <string name="model_download">모델 다운로드</string>
-    <string name="model_hint">처음 번역할 때도 자동으로 내려받습니다. Wi-Fi에서 미리 받아 두면 바로 번역돼요.</string>
+    <string name="model_checking">번역 방식 확인 중…</string>
+    <string name="model_ready">기기 안 모델 준비됨 · 인터넷 없이도 번역</string>
+    <string name="model_online_ready">인터넷 연결로 바로 번역돼요 · 모델 없이 사용 가능</string>
+    <string name="model_downloading">오프라인용 모델 받는 중…</string>
+    <string name="model_download_failed_reason">오프라인 모델을 받지 못했어요: %1$s</string>
+    <string name="model_download_failed_hint">모델이 없어도 인터넷으로 바로 번역되니 그대로 쓰셔도 돼요. 오프라인용으로 쓰려면 Google Play 서비스 업데이트와 네트워크(VPN을 켜 두셨다면 잠시 끄기)를 확인한 뒤 다시 시도해 보세요.</string>
+    <string name="model_downloaded">오프라인 모델을 준비했어요. 이제 인터넷 없이도 번역돼요.</string>
+    <string name="model_download">오프라인 모델 미리 받기</string>
+    <string name="model_hint">모델이 없어도 인터넷으로 바로 번역돼요. 비행기 모드나 인터넷이 느린 곳에서도 쓰려면 미리 받아 두세요.</string>
 
     <string name="start_button">번역 버튼 띄우기</string>
     <string name="stop_button">번역 버튼 끄기</string>
@@ -58,11 +58,10 @@
     <string name="manual_on_own_screen">설정 화면에서는 번역하지 않아요. 번역할 앱 화면에서 눌러 주세요.</string>
     <string name="last_crash_notice">최근 오류: %1$s</string>
     <string name="last_crash_dismiss">지우기</string>
-    <string name="translate_failed">번역하지 못했어요. 네트워크와 번역 모델 상태를 확인해 주세요.</string>
-    <string name="model_not_ready">번역 모델을 준비하지 못했어요. (%1$s) 앱 화면에서 ‘모델 다운로드’로 먼저 받아 보세요.</string>
-    <string name="read_timeout">번역이 제때 끝나지 않아 멈췄어요. 잠시 뒤 다시 눌러 주세요. 모델이 없으면 앱 화면에서 ‘모델 다운로드’를 먼저 받아 두세요.</string>
+    <string name="translate_failed">번역하지 못했어요. 인터넷 연결과 기기 안 모델 상태를 확인해 주세요.</string>
+    <string name="online_translate_failed">인터넷 연결을 확인해 주세요. 기기 안 모델이 없으면 번역할 수 없어요.</string>
+    <string name="read_timeout">번역이 제때 끝나지 않았어요. 잠시 뒤 다시 눌러 주세요.</string>
     <string name="no_text_found">번역할 외국어 글자를 찾지 못했어요.</string>
-    <string name="model_preparing">번역 모델을 준비하는 중이에요. 첫 번역은 조금 걸릴 수 있어요.</string>
 
     <string name="realtime_on">실시간 켜짐</string>
     <string name="realtime_off">실시간 꺼짐</string>

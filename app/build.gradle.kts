@@ -11,8 +11,8 @@ android {
         applicationId = "com.hsm.floatingtranslator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "3.0.3"
+        versionCode = 8
+        versionName = "3.1.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -71,7 +71,9 @@ android {
 
     testOptions {
         unitTests {
-            // 순수 로직(ScreenTextFilter·ReadPacer·ScreenshotBudget·BitmapMemory)을 JVM에서 시험합니다.
+            // 로그(logcat)에 쓰는 android.util.Log 호출이 JVM 테스트에서 예외를 내지 않게 기본값을 돌려준다.
+            isReturnDefaultValues = true
+            // 순수 로직(ScreenTextFilter·ReadPacer·ScreenshotBudget·BitmapMemory·온라인 번역 묶음)을 JVM에서 시험합니다.
             all { test -> test.testLogging { events("passed", "failed", "skipped") } }
         }
     }
@@ -103,4 +105,6 @@ dependencies {
 
     // JVM 단위 테스트
     testImplementation("junit:junit:4.13.2")
+    // 안드로이드의 org.json 은 JVM 테스트에서 스텁이라, 실제 파서로 응답 파싱을 검증합니다.
+    testImplementation("org.json:json:20231013")
 }

@@ -41,7 +41,6 @@ import com.hsm.floatingtranslator.ocr.TextRecognizerFactory
 import com.hsm.floatingtranslator.overlay.TranslationOverlayView
 import com.hsm.floatingtranslator.translation.TranslationEngine
 import com.hsm.floatingtranslator.translation.TranslationEngines
-import com.hsm.floatingtranslator.translation.describeTranslationFailure
 import com.hsm.floatingtranslator.util.AppPrefs
 import com.hsm.floatingtranslator.util.BitmapMemory
 import com.hsm.floatingtranslator.util.DragTracker
@@ -82,7 +81,7 @@ import kotlin.math.roundToInt
  *   → 700ms 디바운스 (움직임이 멈춘 뒤)
  *   → 접근성 트리에서 글자 + 화면 좌표 수집 (부족하면 API 30+ 스크린샷 OCR 보완)
  *   → 같은 줄 병합 · 중복 제거 · 한국어/숫자 블록 제외
- *   → ML Kit 온디바이스 번역 (블록별, 끝나는 대로 하나씩 화면에 표시)
+ *   → 기기 안 모델이 있으면 ML Kit, 없으면 **기다리지 않고** 인터넷 번역 (블록 여러 개를 묶어 한 번에)
  *   → 전체 화면 투명 오버레이에 원문 Rect 위치 그대로 그림
  * ```
  *
@@ -103,6 +102,9 @@ class TranslatorAccessibilityService : AccessibilityService() {
          * 실시간 번역이 아예 멈추던 문제를 막습니다.
          */
         private const val REALTIME_MAX_DEFER_MS = 2_000L
+
+        /** 같은 화면을 읽는 사이 번역 실패 안내가 반복되지 않게 하는 최소 간격. */
+        private const val UNAVAILABLE_NOTICE_INTERVAL_MS = 20_000L
 
         private const val HIDE_BEFORE_CAPTURE_MS = 160L
         private const val CAPTURE_TIMEOUT_MS = 1_500L
@@ -223,8 +225,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
             size > TRANSLATION_CACHE_SIZE
     }
 
-    /** 모델 준비 안내를 언어별로 한 번만 띄웁니다. */
-    private val modelNoticeShown = HashSet<String>()
+    /** 번역을 못 했다는 안내를 마지막으로 띄운 시각(같은 화면에서 반복 방지). */
+    private var lastUnavailableNoticeAtMs = 0L
 
     private val defaultImePackage: String? by lazy {
         runCatching {
@@ -959,12 +961,11 @@ class TranslatorAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 블록을 오버레이에 올리고, 번역이 끝나는 블록부터 하나씩 그립니다.
-     * 전체 번역을 기다리지 않아 화면이 빨리 채워집니다.
+     * 화면 블록에 번역문을 입혀 원문 자리에 그립니다.
      *
-     * v3.0.3: 번역 모델 준비를 **여기서 한 번** 확인합니다(예산 20초). 준비되지 않으면 로딩을
-     * 풀고 원인을 알려 줍니다. 예전에는 블록마다 모델 다운로드를 타임아웃 없이 기다려,
-     * 모델이 없으면 로딩이 영원히 돌았습니다.
+     * v3.1.0: **모델 다운로드를 기다리지 않습니다.** 기기 안 모델이 있는지만 짧게(최대 2초)
+     * 확인하고, 없으면 인터넷 번역으로 곧바로 넘어갑니다. 미번역 블록은 구분자로 묶어 한 요청에
+     * 최대 18블록씩 보내므로, 90블록짜리 화면도 왕복 5번(1초 내외)으로 끝납니다.
      */
     private suspend fun showTranslations(
         blocks: List<ScreenBlock>,
@@ -972,12 +973,6 @@ class TranslatorAccessibilityService : AccessibilityService() {
         startedAt: Long
     ) {
         val source = AppPrefs.getSourceLanguage(this)
-        val modelProblem = prepareModel(source, startedAt)
-        if (modelProblem != null) {
-            Log.w(TAG, "번역 모델 준비 실패: $modelProblem")
-            if (manual) toast(getString(R.string.model_not_ready, modelProblem))
-            return
-        }
 
         val view = ensureOverlay()
         if (view == null) {
@@ -988,103 +983,117 @@ class TranslatorAccessibilityService : AccessibilityService() {
         val items = blocks.map { TranslationOverlayView.Item(it.text, Rect(it.rect)) }
         val generation = view.setItems(items)
 
+        // 1) 이미 번역해 둔 문구는 요청 없이 바로 채웁니다(목록·반복 UI에서 즉시 표시).
         var drawn = 0
-        var failed = 0
-        // 블록 번역은 메인 스레드가 아니라 기본 디스패처에서 돌립니다. 게임처럼 화면이 바쁜
-        // 상황에서 번역 작업이 메인(UI) 스레드에 쌓이지 않게 하고, 화면 갱신만 메인으로 넘깁니다.
-        withContext(Dispatchers.Default) {
-            for (index in items.indices) {
-                ensureActive()
-                if (!view.isCurrent(generation)) return@withContext
-
-                val translated = translateBlock(items[index].original, source, startedAt)
-                if (translated.isNullOrBlank()) {
-                    failed++
-                    continue
-                }
-                val applied = withContext(Dispatchers.Main.immediate) {
-                    view.updateTranslation(generation, index, translated)
-                }
-                if (!applied) return@withContext
-                drawn++
+        val pending = ArrayList<Int>()
+        for (index in items.indices) {
+            val cached = cachedTranslation(source, items[index].original)
+            if (cached == null) {
+                pending.add(index)
+                continue
             }
+            val applied = withContext(Dispatchers.Main.immediate) {
+                view.updateTranslation(generation, index, cached)
+            }
+            if (!applied) return
+            drawn++
         }
+        if (pending.isEmpty()) return
 
-        if (drawn == 0) {
-            if (manual) {
-                toast(
-                    getString(
-                        if (failed > 0) R.string.translate_failed else R.string.no_text_found
-                    )
+        // 2) 기기 안 모델 확인은 '짧게'만. 없으면 다운로드를 기다리지 않고 온라인 번역으로 갑니다.
+        val offlineReady = quickOfflineCheck(source, startedAt)
+
+        // 3) 남은 블록을 묶어 번역합니다(기본 디스패처 → 메인 스레드는 그리기만).
+        //    묶음 하나가 끝날 때마다 그 블록들을 바로 그려서, 90블록짜리 화면도 앞부분부터 보입니다.
+        val appliedFlags = BooleanArray(pending.size)
+        val applyChunk: suspend (List<Int>, List<Result<String>>) -> Unit =
+            applyChunk@{ indices, chunkResults ->
+                for ((slot, pendingSlot) in indices.withIndex()) {
+                    if (pendingSlot !in pending.indices || appliedFlags[pendingSlot]) continue
+                    if (!view.isCurrent(generation)) return@applyChunk
+                    val translated = chunkResults.getOrNull(slot)?.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: continue
+                    val blockIndex = pending[pendingSlot]
+                    cacheTranslation(source, items[blockIndex].original, translated)
+                    val applied = withContext(Dispatchers.Main.immediate) {
+                        view.updateTranslation(generation, blockIndex, translated)
+                    }
+                    if (!applied) return@applyChunk
+                    appliedFlags[pendingSlot] = true
+                    drawn++
+                }
+            }
+
+        val results = withContext(Dispatchers.Default) {
+            readBudget.withStageBudget(
+                TranslationBudget.Stage.BATCH,
+                elapsedSince(startedAt)
+            ) {
+                translationEngine.translateBatch(
+                    pending.map { items[it].original },
+                    source,
+                    TranslateLanguage.KOREAN,
+                    applyChunk
                 )
             }
         }
+        // 콜백을 거치지 않은 결과가 남아 있으면(엔진이 콜백을 부르지 않은 경우) 반영합니다.
+        if (results != null) {
+            withContext(Dispatchers.Default) {
+                applyChunk(pending.indices.toList(), results)
+            }
+        }
+
+        val failed = appliedFlags.count { !it }
+        if (failed > 0) {
+            Log.w(TAG, "번역하지 못한 블록 $failed/${pending.size} (기기 안 모델: $offlineReady)")
+        }
+
+        if (drawn == 0) {
+            // 인터넷도 안 되고 기기 안 모델도 없으면 원인을 한 줄로 알려 줍니다.
+            if (!offlineReady || results == null) {
+                notifyTranslationUnavailable()
+            } else if (manual) {
+                toast(getString(R.string.translate_failed))
+            }
+        }
     }
 
     /**
-     * 번역 모델을 **한 번만** 준비합니다(이미 있으면 즉시 null). 준비는 모델 단계 예산
-     * (기본 20초) 안에서만 기다리고, 넘기거나 실패하면 **이유**를 돌려줍니다.
-     *
-     * 모델이 없다고 확인되면 "준비 중" 안내를 언어별로 한 번 띄운 뒤 다운로드를 시도합니다.
-     * 확인 자체가 실패하면(Play 서비스 일시 오류) 예전처럼 번역을 시도합니다.
+     * 기기 안 모델이 있는지만 **짧게** 확인합니다(모델 단계 예산, 기본 2초).
+     * 응답이 없거나 모델이 없으면 false — 곧바로 온라인 번역으로 진행하며 다운로드는 시도하지
+     * 않습니다(다운로드는 사용자가 설정 화면에서 직접 누를 때만).
      */
-    private suspend fun prepareModel(source: String, startedAt: Long): String? {
-        val limitMs = readBudget.stageTimeoutMs(TranslationBudget.Stage.MODEL, elapsedSince(startedAt))
-        if (limitMs <= 0L) return "전체 시간 예산을 다 써서 모델 확인을 건너뛰었습니다"
-
-        val outcome: Result<Unit>? = readBudget.withStageBudget(
+    private suspend fun quickOfflineCheck(source: String, startedAt: Long): Boolean {
+        val ready = readBudget.withStageBudget(
             TranslationBudget.Stage.MODEL,
             elapsedSince(startedAt)
         ) {
-            val ready = runCatching {
+            runCatching {
                 translationEngine.isModelDownloaded(source, TranslateLanguage.KOREAN)
-            }.getOrDefault(true)
-            if (ready) {
-                Result.success(Unit)
-            } else {
-                noticeModelOnce(source)
-                translationEngine.downloadModel(source, TranslateLanguage.KOREAN)
-            }
+            }.getOrDefault(false)
         }
-        return when {
-            outcome == null -> "모델 준비가 ${limitMs}ms 안에 끝나지 않았습니다"
-            outcome.isSuccess -> null
-            else -> describeTranslationFailure(outcome.exceptionOrNull())
-        }
+        return ready == true
     }
 
-    /** 모델을 처음 받기 전에 언어별로 한 번만 안내합니다. */
-    private fun noticeModelOnce(source: String) {
-        if (!modelNoticeShown.add(source)) return
-        toast(getString(R.string.model_preparing))
+    /** 인터넷 번역도, 기기 안 모델도 없어 번역문을 하나도 그리지 못했을 때의 안내. */
+    private fun notifyTranslationUnavailable() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastUnavailableNoticeAtMs < UNAVAILABLE_NOTICE_INTERVAL_MS) return
+        lastUnavailableNoticeAtMs = now
+        toast(getString(R.string.online_translate_failed))
     }
 
-    /**
-     * 블록 하나를 번역합니다. 같은 문구는 캐시에서 즉시 돌려줍니다.
-     * 블록마다 예산(기본 5초, 남은 전체 예산이 더 적으면 그만큼)을 지켜, 응답이 없는 블록 하나가
-     * 전체 로딩을 붙잡지 않게 합니다.
-     */
-    private suspend fun translateBlock(text: String, source: String, startedAt: Long): String? {
-        val key = "$source|$text"
-        synchronized(translationCache) { translationCache[key] }?.let { return it }
+    /** 같은 문구를 여러 번 번역하지 않도록 캐시에서 꺼냅니다. */
+    private fun cachedTranslation(source: String, text: String): String? =
+        synchronized(translationCache) { translationCache[cacheKey(source, text)] }
 
-        val result = readBudget.withStageBudget(
-            TranslationBudget.Stage.BLOCK,
-            elapsedSince(startedAt)
-        ) {
-            translationEngine.translate(text, source, TranslateLanguage.KOREAN)
-        }
-        if (result == null) {
-            Log.w(TAG, "블록 번역이 예산을 넘겨 건너뛰었습니다: ${text.take(24)}")
-            return null
-        }
-        return result.getOrElse { error ->
-            Log.e(TAG, "블록 번역 실패: ${text.take(24)}", error)
-            null
-        }?.takeIf { it.isNotBlank() }?.also { translated ->
-            synchronized(translationCache) { translationCache[key] = translated }
-        }
+    private fun cacheTranslation(source: String, text: String, translated: String) {
+        synchronized(translationCache) { translationCache[cacheKey(source, text)] = translated }
     }
+
+    private fun cacheKey(source: String, text: String): String = "$source|${text.trim()}"
 
     private suspend fun recognizeBlocks(
         bitmap: Bitmap,
